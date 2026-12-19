@@ -197,11 +197,10 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
     }
 }
 
-/// The visualizer's rhythm mode: the bars show what is new in the sound, not how loud it is, and the bass leads.
-/// Each band is measured against its own recent average (a steady loud note sits still, a hit jumps); the
-/// higher a band, the bigger the jump it needs and the less of a bar it can raise on its own (a hat or a vocal
-/// stirs its bar a little), while a bass hit bounces every bar at once. Reacts on the measurement that brings
-/// the hit, with no waiting: a few operations a frame on the levels already there, nothing more is listened to.
+/// The visualizer's rhythm mode: the bars show what is new in the sound, not how loud it is. Each band is
+/// measured against its own recent average (a steady loud note sits still, a hit jumps), and a bass hit
+/// bounces every bar, the low ones most. Five subtractions a frame on the levels already there: nothing more
+/// is listened to or computed.
 #[derive(Default)]
 pub struct Rhythm {
     avg: [f32; BANDS], // each band's level over the last moment (0..1 as `levels`)
@@ -210,16 +209,12 @@ pub struct Rhythm {
     started: bool,
 }
 
-/// How far over its average each band must rise for its own full jump (0.2 of the 44 dB scale is about 9 dB):
-/// the higher bands need more.
-const RISE_FULL: [f32; BANDS] = [0.18, 0.24, 0.3, 0.34, 0.38];
-/// How much of a bar a band's own jump can raise: all of it for the bass, a little for the highs.
-const OWN: [f32; BANDS] = [1.0, 0.7, 0.5, 0.42, 0.36];
+/// How far over its average a band must rise for a full bar: 0.2 of the 44 dB scale, about 9 dB.
+const RISE_FULL: f32 = 0.2;
 /// A bass hit: this far over the bass average (about 4 dB), no sooner than 130 ms after the last one.
 const HIT_RISE: f32 = 0.09;
 const HIT_GAP: f32 = 0.13;
-/// How high a bass hit throws each bar.
-const WEIGHT: [f32; BANDS] = [1.0, 0.88, 0.76, 0.66, 0.58];
+const WEIGHT: [f32; BANDS] = [1.0, 0.85, 0.7, 0.6, 0.5];
 
 impl Rhythm {
     /// Bar heights 0..1 for `heard` (as `levels`), `dt` seconds after the last call.
@@ -234,7 +229,7 @@ impl Rhythm {
         self.beat *= (-dt / 0.15).exp();
         let follow = 1.0 - (-dt / 0.4).exp();
         std::array::from_fn(|i| {
-            let rise = ((heard[i] - self.avg[i]) / RISE_FULL[i]).fclamp(0.0, 1.0) * OWN[i];
+            let rise = ((heard[i] - self.avg[i]) / RISE_FULL).fclamp(0.0, 1.0);
             self.avg[i] += (heard[i] - self.avg[i]) * follow;
             rise.max(self.beat * WEIGHT[i])
         })
@@ -245,10 +240,9 @@ impl Rhythm {
 mod tests {
     use super::{Rhythm, BANDS};
 
-    /// A steady loud sound settles to still bars; a bass hit every half second bounces them each time, on the
-    /// very frame it arrives.
+    /// A steady loud sound settles to still bars; a bass hit every half second bounces them each time.
     #[test]
-    fn kicks_bounce_at_once() {
+    fn rhythm() {
         let mut r = Rhythm::default();
         let dt = 0.016;
         let mut last = [0.0; BANDS];
@@ -262,26 +256,9 @@ mod tests {
             let kick = (t % 0.5) < 0.05;
             let bars = r.step([if kick { 1.0 } else { 0.8 }, 0.6, 0.5, 0.4, 0.3], dt);
             if kick && (t % 0.5) < dt {
-                hits += usize::from(bars[0] > 0.9 && bars[4] > 0.5);
+                hits += usize::from(bars[0] > 0.9 && bars[4] > 0.4);
             }
         }
         assert!(hits >= 8, "{hits} bounces for 9 kicks");
-    }
-
-    /// Hats and vocals over a steady bass stir the high bars only a little, never a full bounce.
-    #[test]
-    fn highs_only_stir() {
-        let mut r = Rhythm::default();
-        let mut most = [0.0f32; BANDS];
-        for f in 0..400 {
-            let t = f as f32 * 0.016;
-            let w = |k: f32| 0.5 + 0.4 * (t * k).sin().abs();
-            let bars = r.step([0.6, w(17.0), w(29.0), w(41.0), if (t % 0.125) < 0.02 { 0.95 } else { 0.3 }], 0.016);
-            for (m, b) in most.iter_mut().zip(bars) {
-                *m = m.max(b);
-            }
-        }
-        assert!(most[0] < 0.05, "bass bar moved: {most:?}");
-        assert!(most[1..].iter().zip(&super::OWN[1..]).all(|(m, own)| m <= own), "{most:?}");
     }
 }
