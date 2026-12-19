@@ -15,16 +15,36 @@ fn startup_link() -> PathBuf {
     crate::install::env_path("APPDATA").join(r"Microsoft\Windows\Start Menu\Programs\Startup\RustKnob.lnk")
 }
 
-pub fn is_enabled() -> bool {
+/// Both entries are there.
+fn complete() -> bool {
+    run_entry() && startup_link().exists()
+}
+
+/// At a start of the installed copy: "start with Windows" as last chosen (`wanted`, from the settings file;
+/// None the first time: as found) comes back when an entry of it went missing, and it says so in start.txt.
+/// Returns the choice, to be kept in the settings file.
+pub fn keep(wanted: Option<bool>) -> bool {
+    let on = wanted.unwrap_or_else(is_enabled);
+    if on && !complete() {
+        crate::log_start(if run_entry() { "the Startup shortcut was missing: made again" } else { "the Run entry was missing: made again" });
+        set(true);
+    }
+    on
+}
+
+fn run_entry() -> bool {
     unsafe {
         let mut key = HKEY::default();
-        let run = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &mut key).is_ok() && {
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &mut key).is_ok() && {
             let found = RegQueryValueExW(key, w!("RustKnob"), None, None, None, None).is_ok();
             let _ = RegCloseKey(key);
             found
-        };
-        run || startup_link().exists()
+        }
     }
+}
+
+pub fn is_enabled() -> bool {
+    run_entry() || startup_link().exists()
 }
 
 /// Starts this exe at login (or stops doing so): the settings switch.

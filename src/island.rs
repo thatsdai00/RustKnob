@@ -370,6 +370,15 @@ pub unsafe fn init(cfg: Config, hwnd: HWND) {
     media::start(hwnd.0 as isize, WM_APP_SONG, WM_APP_PIN);
     mouse::set_enabled(st().cfg.mouse, hwnd.0 as isize, WM_APP_MOUSE);
     crate::battery::set_enabled(st().cfg.mouse, hwnd.0 as isize, WM_APP_BATTERY, mouse::products);
+    if install::running_installed() {
+        // "start with Windows": back if an entry of it went missing since the last start
+        let s = st();
+        let kept = Some(autostart::keep(s.cfg.autostart));
+        if s.cfg.autostart != kept {
+            s.cfg.autostart = kept;
+            s.cfg.save();
+        }
+    }
     crate::discord::set_enabled(st().cfg.discord, hwnd.0 as isize, WM_APP_DISCORD);
     ntfy::start(&st().cfg, hwnd.0 as isize, WM_APP_NTFY);
     if !tray::add(hwnd) {
@@ -1937,7 +1946,10 @@ unsafe fn settings_click(hwnd: HWND, screen: POINT) {
                         SetTimer(hwnd, T_UPDATE, 3000, None); // look right away
                     }
                 }
-                ui::TOGGLE_AUTOSTART => autostart::set(s.autostart),
+                ui::TOGGLE_AUTOSTART => {
+                    autostart::set(s.autostart);
+                    s.cfg.autostart = Some(s.autostart);
+                }
                 ui::TOGGLE_DISCORD => crate::discord::set_enabled(s.cfg.discord, hwnd.0 as isize, WM_APP_DISCORD),
                 _ => {}
             }

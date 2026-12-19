@@ -201,7 +201,7 @@ fn main() {
 
 /// A line in %LOCALAPPDATA%\RustKnob\start.txt for every start (with its arguments): when it did not come up
 /// at a login, this tells whether Windows started it at all. Kept to its last 4 KB.
-fn log_start(what: &str) {
+pub fn log_start(what: &str) {
     let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("RustKnob");
     if !dir.is_absolute() {
         return;
