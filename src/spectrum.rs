@@ -103,6 +103,16 @@ impl Format {
 
 unsafe fn capture() -> Result<()> {
     let device_now = crate::device::RENDER_CHANGES.load(Relaxed); // a new default device ends this capture
+    let app = crate::media::source_app(); // another app taking over the media ends it too
+    // the app playing the media alone (and its child processes: a browser plays from one), else everything
+    // the speakers get (Windows before 10 2004, or an app whose process cannot be told from its id)
+    if let Some((client, format)) = app_pid(&app).and_then(|pid| app_client(pid).ok()) {
+        let capture = client.GetService::<IAudioCaptureClient>()?;
+        client.Start()?;
+        let result = listen(&capture, &format, device_now, &app);
+        let _ = client.Stop();
+        return result;
+    }
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -125,13 +135,100 @@ unsafe fn capture() -> Result<()> {
     CoTaskMemFree(Some(mix as *const _));
     let capture = started?;
     client.Start()?;
-    let result = listen(&capture, &format, device_now);
+    let result = listen(&capture, &format, device_now, &app);
     let _ = client.Stop();
     result
 }
 
-/// Reads the capture until the visualizer is no longer wanted (or the default device changes).
-unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32) -> Result<()> {
+/// The process of the app whose AppUserModelId is `app`: "Spotify.exe" (or "Chrome") names its exe, a packaged
+/// app ("AppleInc.AppleMusicWin_...!App") is asked for its id. Of several (a browser has many), the one the
+/// others descend from.
+unsafe fn app_pid(app: &str) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if app.is_empty() {
+        return None;
+    }
+    let want = app.to_ascii_lowercase();
+    let exe = if want.ends_with(".exe") { want.clone() } else { format!("{want}.exe") };
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+    let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut found: Vec<(u32, u32)> = Vec::new(); // (pid, parent)
+    let mut more = Process32FirstW(snap, &mut e).is_ok();
+    while more {
+        let matches = if want.contains('!') {
+            // a packaged app: its processes carry its id
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID).is_ok_and(|h| {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                let ok = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(h, &mut len, windows::core::PWSTR(buf.as_mut_ptr())).is_ok();
+                let _ = CloseHandle(h);
+                ok && String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]).eq_ignore_ascii_case(app)
+            })
+        } else {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(&exe)
+        };
+        if matches {
+            found.push((e.th32ProcessID, e.th32ParentProcessID));
+        }
+        more = Process32NextW(snap, &mut e).is_ok();
+    }
+    let _ = CloseHandle(snap);
+    found.iter().find(|(_, parent)| !found.iter().any(|(p, _)| p == parent)).or(found.first()).map(|f| f.0)
+}
+
+/// Says the activation finished: ActivateAudioInterfaceAsync calls back on a thread of its own.
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct Activated(windows::Win32::Foundation::HANDLE);
+
+impl IAgileObject_Impl for Activated_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Option<&IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        unsafe { windows::Win32::System::Threading::SetEvent(self.0) }
+    }
+}
+
+/// A loopback capture of one process and its children (Windows 10 2004 and later), 16-bit stereo at 44.1 kHz.
+unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format)> {
+    use windows::core::{Interface, HRESULT, IUnknown};
+    use windows::Win32::Foundation::{CloseHandle, E_FAIL, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 { ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE } },
+    };
+    // a PROPVARIANT holding the parameters as a blob (VT_BLOB), laid out by hand: nothing for it to free
+    #[repr(C)]
+    struct Blob {
+        vt: u16,
+        reserved: [u16; 3],
+        size: u32,
+        data: *const AUDIOCLIENT_ACTIVATION_PARAMS,
+    }
+    let blob = Blob { vt: 65, reserved: [0; 3], size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, data: &params };
+    let event = CreateEventW(None, false, false, None)?;
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(event).into();
+    let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const Blob as *const windows::core::PROPVARIANT), &handler);
+    let done = op.is_ok() && WaitForSingleObject(event, 3000) == WAIT_OBJECT_0;
+    let _ = CloseHandle(event);
+    if !done {
+        return Err(E_FAIL.into());
+    }
+    let (mut hr, mut got): (HRESULT, Option<IUnknown>) = (HRESULT(0), None);
+    op?.GetActivateResult(&mut hr, &mut got)?;
+    hr.ok()?;
+    let client: IAudioClient = got.ok_or(windows::core::Error::from(E_FAIL))?.cast()?;
+    let wave = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: 44100, nAvgBytesPerSec: 44100 * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 1_000_000, 0, &wave, None)?;
+    Ok((client, Format { channels: 2, float: false, bytes: 2, rate: 44100.0 }))
+}
+
+/// Reads the capture until the visualizer is no longer wanted (or the default device, or the media's app,
+/// changes).
+unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32, app: &str) -> Result<()> {
     let window: Vec<f32> = (0..WINDOW).map(|i| 0.5 - 0.5 * (TAU * i as f32 / WINDOW as f32).cos()).collect(); // Hann
     let coefficients: [[f32; 2]; BANDS] = std::array::from_fn(|b| std::array::from_fn(|k| 2.0 * (TAU * BINS[b][k] / format.rate).cos()));
     let mut ring = vec![0.0f32; WINDOW];
@@ -139,7 +236,7 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
     let mut at = 0usize;
     let mut shown = [0.0f32; BANDS];
     loop {
-        if !wanted() || crate::device::RENDER_CHANGES.load(Relaxed) != device_now {
+        if !wanted() || crate::device::RENDER_CHANGES.load(Relaxed) != device_now || crate::media::source_app() != app {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(POLL_MS));
@@ -260,5 +357,39 @@ mod tests {
             }
         }
         assert!(hits >= 8, "{hits} bounces for 9 kicks");
+    }
+}
+
+#[cfg(test)]
+mod app_capture {
+    /// Hears one process alone: `cargo test --release app_capture -- --ignored --nocapture` while
+    /// `RK_PID` (playing) and `RK_QUIET_PID` (not playing) are set.
+    #[test]
+    #[ignore]
+    fn one_process_only() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            for var in ["RK_PID", "RK_QUIET_PID"] {
+                let pid: u32 = std::env::var(var).unwrap().parse().unwrap();
+                let (client, format) = super::app_client(pid).expect("process loopback");
+                let capture = client.GetService::<super::IAudioCaptureClient>().unwrap();
+                client.Start().unwrap();
+                let (mut loudest, mut frames) = (0f32, 0usize);
+                for _ in 0..60 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    while capture.GetNextPacketSize().unwrap() > 0 {
+                        let (mut data, mut got, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                        capture.GetBuffer(&mut data, &mut got, &mut flags, None, None).unwrap();
+                        for i in 0..got as usize * 2 {
+                            loudest = loudest.max(format.sample(data, i).abs());
+                        }
+                        frames += got as usize;
+                        capture.ReleaseBuffer(got).unwrap();
+                    }
+                }
+                let _ = client.Stop();
+                println!("{var} {pid}: {frames} frames, loudest {loudest:.4}");
+            }
+        }
     }
 }

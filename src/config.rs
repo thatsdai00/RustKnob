@@ -66,7 +66,7 @@ impl Default for Config {
             mouse: true,
             tray_battery: false,
             taskbar_battery: true,
-            viz_rhythm: false,
+            viz_rhythm: true,
             autostart: None,
             discord: true,
             auto_update: true,

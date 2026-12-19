@@ -76,6 +76,21 @@ pub fn set_pin(on: bool) {
 }
 
 static SONG: Mutex<Option<Arc<Song>>> = Mutex::new(None);
+/// The app the media session belongs to (its AppUserModelId: "Spotify.exe", a packaged app's "Family!App").
+static SOURCE: Mutex<String> = Mutex::new(String::new());
+
+/// The app playing the media now (the visualizer listens to it alone); empty when there is none.
+pub fn source_app() -> String {
+    SOURCE.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_source(app: &str) {
+    if let Ok(mut s) = SOURCE.lock() {
+        if *s != app {
+            *s = app.to_string();
+        }
+    }
+}
 
 /// Set after a play/pause toggle: 1 = now playing, 2 = now paused.
 pub static PLAY_EVENT: AtomicU32 = AtomicU32::new(0);
@@ -167,6 +182,7 @@ impl Listener {
                 Ok(())
             }))?;
             self.sub = Some((ses.clone(), t1, t2, t3));
+            set_source(&app);
             self.app = app;
         }
 
@@ -266,6 +282,7 @@ impl Listener {
             let _ = old.RemoveTimelinePropertiesChanged(t3);
         }
         self.app.clear();
+        set_source("");
     }
 
     fn tell_pin(&self) {
