@@ -231,6 +231,7 @@ struct State {
     pin_tall: bool,                  // the pinned capsule is the tall one (this song has lyrics)
     pin_suspended: bool,                 // a full-screen app is in front: the pinned capsule steps aside
     viz: [f32; 5],                       // bar heights 0..1
+    rhythm: spectrum::Rhythm,            // the visualizer's rhythm mode (bass hits)
     steady_drawn: bool,                  // the last frame was a full draw of a settled capsule
     notice_icon: u8,            // 0 bell (push), 1 clipboard (screenshot copied), 2 check (pasted), 3 Discord's icon
     drag_polls: u8,              // checks left after a drag started
@@ -340,6 +341,7 @@ pub unsafe fn init(cfg: Config, hwnd: HWND) {
         pin_tall: false,
         pin_suspended: false,
         viz: [0.0; 5],
+        rhythm: Default::default(),
         steady_drawn: false,
         notice_icon: 0,
         drag_polls: 0,
@@ -555,7 +557,7 @@ impl State {
     /// The settings switches, in the panel's order.
     fn switches(&mut self) -> [&mut bool; ui::TOGGLES] {
         let c = &mut self.cfg;
-        [&mut c.click_sound, &mut c.notify_song, &mut c.notify_device, &mut c.volume_keys, &mut c.low_power, &mut c.upload_sound, &mut c.screenshot, &mut c.pin_media, &mut c.pin_fullscreen, &mut c.pin_lyrics, &mut c.lyric_words, &mut c.mouse, &mut c.tray_battery, &mut c.auto_update, &mut self.autostart, &mut c.discord, &mut c.taskbar_battery]
+        [&mut c.click_sound, &mut c.notify_song, &mut c.notify_device, &mut c.volume_keys, &mut c.low_power, &mut c.upload_sound, &mut c.screenshot, &mut c.pin_media, &mut c.pin_fullscreen, &mut c.pin_lyrics, &mut c.lyric_words, &mut c.mouse, &mut c.tray_battery, &mut c.auto_update, &mut self.autostart, &mut c.discord, &mut c.taskbar_battery, &mut c.viz_rhythm]
     }
 
     fn toggle_targets(&mut self) -> [f32; ui::TOGGLES] {
@@ -1631,7 +1633,10 @@ impl State {
 /// spectrum.rs). They rise fast and fall slower, and settle when nothing plays.
 fn viz_step(s: &mut State, dt: f32) {
     let playing = media::playing();
-    for (bar, heard) in s.viz.iter_mut().zip(spectrum::levels()) {
+    let heard = spectrum::levels();
+    // normal: how loud each band is; rhythm: what is new in it (a steady loud note sits still, a bass hit bounces)
+    let shown = if s.cfg.viz_rhythm { s.rhythm.step(heard, dt) } else { heard };
+    for (bar, heard) in s.viz.iter_mut().zip(shown) {
         let target = if playing { 0.07 + 0.93 * heard } else { 0.06 };
         let rate = if target > *bar { 34.0 } else { 11.0 };
         *bar += (target - *bar) * (1.0 - (-dt * rate).exp());

@@ -40,7 +40,7 @@ pub const CAPSULE_RADIUS: f32 = 34.0;
 
 // ---- settings panel --------------------------------------------------------
 
-pub const ROWS: usize = 27;
+pub const ROWS: usize = 28;
 pub const ROW_H: f32 = 26.0;
 pub const PAD: f32 = 12.0;
 pub const TAB_H: f32 = 36.0; // the tab bar over the rows
@@ -49,7 +49,7 @@ pub const SETTINGS_W: f32 = 380.0;
 /// The settings' tabs and the rows each shows, in order: General, Media, Devices, Notifications.
 pub const TABS: [&[usize]; 4] = [
     &[0, 3, ROW_STEP, 4, 6, 5, TOGGLE_AUTOSTART, TOGGLE_AUTO_UPDATE, ROW_LANG, ROW_THEME, ROW_UPDATE, ROW_QUIT],
-    &[1, 7, 8, 9, 10],
+    &[1, 7, 8, TOGGLE_RHYTHM, 9, 10],
     &[11, 2, TOGGLE_TASKBAR, TOGGLE_TRAY_BATTERY],
     &[TOGGLE_DISCORD, ROW_TOPIC, ROW_TOPIC + 1, ROW_TOKEN, ROW_SOUND, ROW_VOLUME],
 ];
@@ -81,21 +81,22 @@ pub fn tab_at(tx: f32, ty: f32) -> Option<usize> {
     ((PAD..PAD + TAB_H).contains(&ty) && (PAD..SETTINGS_W - PAD).contains(&tx)).then(|| (((tx - PAD) / w) as usize).min(TABS.len() - 1))
 }
 
-pub const TOGGLES: usize = 17; // rows 0..16 are on/off switches
+pub const TOGGLES: usize = 18; // rows 0..17 are on/off switches
 pub const TOGGLE_TRAY_BATTERY: usize = 12;
 pub const TOGGLE_AUTO_UPDATE: usize = 13;
 pub const TOGGLE_AUTOSTART: usize = 14;
 pub const TOGGLE_DISCORD: usize = 15;
 pub const TOGGLE_TASKBAR: usize = 16;
-pub const ROW_STEP: usize = 17;
-pub const ROW_TOPIC: usize = 18; // ntfy topic, server and token are text fields
-pub const ROW_TOKEN: usize = 20;
-pub const ROW_SOUND: usize = 21; // notification sound file picker
-pub const ROW_VOLUME: usize = 22; // notification sound level
-pub const ROW_LANG: usize = 23; // click cycles auto / English / Türkçe
-pub const ROW_THEME: usize = 24; // click cycles auto / dark / light
-pub const ROW_UPDATE: usize = 25; // click: look for a new release now (and install it)
-pub const ROW_QUIT: usize = 26;
+pub const TOGGLE_RHYTHM: usize = 17;
+pub const ROW_STEP: usize = 18;
+pub const ROW_TOPIC: usize = 19; // ntfy topic, server and token are text fields
+pub const ROW_TOKEN: usize = 21;
+pub const ROW_SOUND: usize = 22; // notification sound file picker
+pub const ROW_VOLUME: usize = 23; // notification sound level
+pub const ROW_LANG: usize = 24; // click cycles auto / English / Türkçe
+pub const ROW_THEME: usize = 25; // click cycles auto / dark / light
+pub const ROW_UPDATE: usize = 26; // click: look for a new release now (and install it)
+pub const ROW_QUIT: usize = 27;
 
 // stepper control geometry, measured from the panel's right edge
 pub const STEP_MINUS_X: f32 = 86.0;

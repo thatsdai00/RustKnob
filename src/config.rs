@@ -30,6 +30,7 @@ pub struct Config {
     pub mouse: bool,          // gaming mouse (Razer Viper V3 Pro, Logitech Superlight 2): DPI, battery, wake-ups
     pub tray_battery: bool,   // each device's battery as an icon of its own in the notification area
     pub taskbar_battery: bool, // every device's battery in one strip on the taskbar, left of the notification area
+    pub viz_rhythm: bool,      // the visualizer bounces on what is new in the sound (bass hits), not on how loud it is
     pub discord: bool,        // a card when Discord's microphone or headphones switch changes (discord.rs)
     pub auto_update: bool,    // fetch new releases from GitHub by itself
     pub ntfy_server: String,
@@ -64,6 +65,7 @@ impl Default for Config {
             mouse: true,
             tray_battery: false,
             taskbar_battery: true,
+            viz_rhythm: false,
             discord: true,
             auto_update: true,
             ntfy_server: "https://ntfy.sh".into(),
@@ -116,6 +118,7 @@ impl Config {
                 "mouse" | "razer" => cfg.mouse = flag,
                 "tray_battery" => cfg.tray_battery = flag,
                 "taskbar_battery" => cfg.taskbar_battery = flag,
+                "viz_rhythm" => cfg.viz_rhythm = flag,
                 "discord" => cfg.discord = flag,
                 "auto_update" => cfg.auto_update = flag,
                 "ntfy_server" if !val.is_empty() => cfg.ntfy_server = val.to_string(),
@@ -141,7 +144,7 @@ impl Config {
              ; tekerlek / ses tusu basina ses adimi (yuzde)\nstep={}\n\
              ; tekerlek birakildiktan sonra kapanma suresi (ms)\nhide_ms={}\n\
              notify_song={}\nnotify_device={}\nvolume_keys={}\nclick_sound={}\nlow_power={}\nupload_sound={}\nscreenshot={}\npin_media={}\npin_fullscreen={}\npin_lyrics={}\n\
-             lyric_words={}\nmouse={}\ntray_battery={}\ntaskbar_battery={}\ndiscord={}\nauto_update={}\n\
+             lyric_words={}\nmouse={}\ntray_battery={}\ntaskbar_battery={}\nviz_rhythm={}\ndiscord={}\nauto_update={}\n\
              ; ntfy bildirimleri: topic bos birakilirsa kapali. ntfy_sound: mp3/wav yolu (bos = yerlesik cin sesi).\n\
              ntfy_server={}\nntfy_topic={}\nntfy_token={}\nntfy_sound={}\nntfy_volume={}\n\
              ; sozler sesten ne kadar once gosterilsin (ms; gecikiyorsa artir, erken geliyorsa eksi yap)\nlyric_ahead_ms={}\n\
@@ -165,6 +168,7 @@ impl Config {
             b(self.mouse),
             b(self.tray_battery),
             b(self.taskbar_battery),
+            b(self.viz_rhythm),
             b(self.discord),
             b(self.auto_update),
             self.ntfy_server,

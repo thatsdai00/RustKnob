@@ -196,3 +196,69 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
         publish(shown);
     }
 }
+
+/// The visualizer's rhythm mode: the bars show what is new in the sound, not how loud it is. Each band is
+/// measured against its own recent average (a steady loud note sits still, a hit jumps), and a bass hit
+/// bounces every bar, the low ones most. Five subtractions a frame on the levels already there: nothing more
+/// is listened to or computed.
+#[derive(Default)]
+pub struct Rhythm {
+    avg: [f32; BANDS], // each band's level over the last moment (0..1 as `levels`)
+    beat: f32,         // the bass hit's bounce, 1 at the hit, falling
+    since: f32,        // seconds since the last hit
+    started: bool,
+}
+
+/// How far over its average a band must rise for a full bar: 0.2 of the 44 dB scale, about 9 dB.
+const RISE_FULL: f32 = 0.2;
+/// A bass hit: this far over the bass average (about 4 dB), no sooner than 130 ms after the last one.
+const HIT_RISE: f32 = 0.09;
+const HIT_GAP: f32 = 0.13;
+const WEIGHT: [f32; BANDS] = [1.0, 0.85, 0.7, 0.6, 0.5];
+
+impl Rhythm {
+    /// Bar heights 0..1 for `heard` (as `levels`), `dt` seconds after the last call.
+    pub fn step(&mut self, heard: [f32; BANDS], dt: f32) -> [f32; BANDS] {
+        if !self.started {
+            (self.avg, self.started) = (heard, true);
+        }
+        self.since += dt;
+        if heard[0] - self.avg[0] > HIT_RISE && self.since > HIT_GAP {
+            (self.beat, self.since) = (1.0, 0.0);
+        }
+        self.beat *= (-dt / 0.15).exp();
+        let follow = 1.0 - (-dt / 0.4).exp();
+        std::array::from_fn(|i| {
+            let rise = ((heard[i] - self.avg[i]) / RISE_FULL).fclamp(0.0, 1.0);
+            self.avg[i] += (heard[i] - self.avg[i]) * follow;
+            rise.max(self.beat * WEIGHT[i])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rhythm, BANDS};
+
+    /// A steady loud sound settles to still bars; a bass hit every half second bounces them each time.
+    #[test]
+    fn rhythm() {
+        let mut r = Rhythm::default();
+        let dt = 0.016;
+        let mut last = [0.0; BANDS];
+        for _ in 0..200 {
+            last = r.step([0.9; BANDS], dt);
+        }
+        assert!(last.iter().all(|&b| b < 0.05), "steady sound: {last:?}");
+        let mut hits = 0;
+        for f in 0..300 {
+            let t = f as f32 * dt;
+            let kick = (t % 0.5) < 0.05;
+            let bars = r.step([if kick { 1.0 } else { 0.8 }, 0.6, 0.5, 0.4, 0.3], dt);
+            if kick && (t % 0.5) < dt {
+                hits += usize::from(bars[0] > 0.9 && bars[4] > 0.4);
+            }
+        }
+        assert!(hits >= 8, "{hits} bounces for 9 kicks");
+    }
+}
