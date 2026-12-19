@@ -180,7 +180,7 @@ fn main() {
         }
         let _ = RegisterHotKey(hwnd, 2, settings_key.0 | MOD_NOREPEAT, settings_key.1);
         let _ = RegisterHotKey(hwnd, 3, history_key.0 | MOD_NOREPEAT, history_key.1);
-        let hooks = hook::install(hinst, hwnd);
+        let hooks = hook::start(hinst, hwnd);
 
         if let Some(update) = setup {
             island::open_setup(hwnd, update);
@@ -193,8 +193,8 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        for h in hooks.into_iter().flatten() {
-            let _ = UnhookWindowsHookEx(h);
+        if hooks != 0 {
+            let _ = PostThreadMessageW(hooks, WM_QUIT, WPARAM(0), LPARAM(0)); // the hooks come off with their thread
         }
     }
 }
@@ -220,16 +220,15 @@ pub fn log_start(what: &str) {
 }
 
 /// Idle: low priority + EcoQoS, so the capsule never competes with a game. While it is on screen (`on` false)
-/// it runs at normal speed: a frame must not take long, the mouse hooks wait for it.
+/// it runs at normal speed. (The input hooks have a thread of their own, see hook::start.)
 ///
 /// # Safety
-/// Win32 calls on this process only; called from the UI thread, which runs the input hooks.
+/// Win32 calls on this process only; called from the UI thread.
 pub unsafe fn efficiency_mode(on: bool) {
     let process = GetCurrentProcess();
     let _ = SetPriorityClass(process, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
-    // ...but the input hooks on this thread answer every click and key of the whole desktop at once, even with
-    // all cores busy: a hook that keeps Windows waiting lags the mouse and is dropped for good. They take
-    // microseconds, so this costs a game nothing.
+    // ...but the UI thread keeps its place: the pinned capsule (with its visualizer) still has to keep up
+    // with a game filling every core. Its frames are short, so this costs a game nothing.
     let _ = SetThreadPriority(GetCurrentThread(), if on { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_NORMAL });
     let throttle = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,

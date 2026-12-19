@@ -700,7 +700,7 @@ unsafe fn open(hwnd: HWND, kind: Kind, manual: bool, hide: Option<u32>) {
     if fresh {
         s.last_tick = Some(Instant::now());
         draw_and_present(hwnd);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, s.win.0, s.win.1, s.surf.pw as i32, s.surf.ph as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(hwnd, top_slot(), s.win.0, s.win.1, s.surf.pw as i32, s.surf.ph as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         s.visible = true;
     } else {
         raise(hwnd); // up for a while (pinned): an always-on-top window opened since may be over it
@@ -734,7 +734,13 @@ unsafe fn place(s: &mut State, mon: HMONITOR, kind: Kind) {
 
 /// Back on top of the always-on-top windows, without moving, resizing or activating.
 unsafe fn raise(hwnd: HWND) {
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    let _ = SetWindowPos(hwnd, top_slot(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+/// Where the capsule goes in the z-order: on top of everything, but under the screenshot overlay while it is up
+/// (the pinned capsule's checks would otherwise lift it over the frozen screen).
+unsafe fn top_slot() -> HWND {
+    snip::window().unwrap_or(HWND_TOPMOST)
 }
 
 /// Is a visible, uncloaked window above the capsule's window and over the shape? Walks the z-order from the
@@ -767,7 +773,7 @@ unsafe fn reseat(hwnd: HWND) {
     s.steady_drawn = false;
     draw_and_present(hwnd);
     let _ = ShowWindow(hwnd, SW_HIDE);
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, s.win.0, s.win.1, s.surf.pw as i32, s.surf.ph as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let _ = SetWindowPos(hwnd, top_slot(), s.win.0, s.win.1, s.surf.pw as i32, s.surf.ph as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     s.sync_hooks();
     frames(hwnd);
 }
@@ -2711,7 +2717,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_APP_SNIP => {
             let s = st();
             if s.cfg.screenshot && s.setup.is_none() {
-                snip::start(hwnd, s.strings().snip_hint);
+                snip::start(hwnd, s.strings().snip_hint, s.strings().snip_window);
             }
         }
         WM_APP_SNIP_CANCEL => snip::cancel(),

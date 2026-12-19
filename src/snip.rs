@@ -1,5 +1,8 @@
 // Screenshot: Win+Shift+S freezes the screen, dims it and lets you drag a rectangle; letting go copies that
-// part to the clipboard.
+// part to the clipboard. Each window whose top right corner shows carries a round badge, a window that turns
+// into a flashing camera and back: hovering it opens it into a pill with the window's own icon and name while a
+// faint blue scan spreads over the window from it; clicking it takes that window alone, drawn by itself (what
+// lies over it stays out).
 //
 // Made to be cheap: one grab of the screen, and then only the rectangles that changed are
 // redrawn (the dimmed rows computed from the grab, anti-aliased shapes and text on top) and blitted, a
@@ -7,7 +10,7 @@
 // fades in and out through the compositor, and everything is freed when it closes. The look follows the
 // capsule: pure black pills, the same top margin, springy entrances.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering::*};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
@@ -36,9 +39,50 @@ const MIN_SIDE: i32 = 4; // a smaller drag counts as a mis-click
 const STRIP_H: i32 = 128; // rows drawn at once
 const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 const BLACK: [f32; 3] = [0.0, 0.0, 0.0];
+const BLUE: [f32; 3] = [10.0, 132.0, 255.0];
+const SNAP_MIN: i32 = 48; // smaller windows get no badge
+const BADGE_R: f32 = 15.0; // the badge's radius, logical px (grown with the screen, see `bscale`)
+const BADGE_IN: f32 = 10.0; // its gap to the window's top and right edges
+const ICON_PX: f32 = 16.0; // the icon in it
+const LOOP_S: f32 = 3.6; // the badge's window -> camera -> window loop
+const SCAN_IN_S: f32 = 0.48; // the blue spreading over a window
+const SCAN_OUT_S: f32 = 0.22; // and drawing back
+const SCAN_BAND: f32 = 90.0; // the bright wake behind the scan's front, logical px
+const SCAN_BASE: f32 = 0.045; // the blue left over the window: a faint veil
+const SCAN_WAKE: f32 = 0.07; // a little more of it just behind the front
+const SCAN_FRONT: f32 = 0.10; // the front itself, a thin line
 const GLYPHS: &str = "0123456789 ×"; // all the size label needs
 
 type Rect = (i32, i32, i32, i32); // x0, y0, x1, y1 (end exclusive)
+
+/// A window on the screen as it was grabbed.
+struct Win {
+    hwnd: isize,
+    rect: Rect,
+    title: String,
+    icon: Vec<u32>,              // premultiplied ARGB, ICON_PX scaled square; empty: none found
+    badge: Option<(f32, f32)>,   // the badge's center, when the window's top right corner shows
+    label: Option<TextBmp>,      // its pill's text, made on the first hover
+    open: f32,                   // the badge: 0 = a circle, 1 = the full pill
+}
+
+/// The blue spreading over a window from a point (its badge, or its top right corner), or drawing back to it.
+#[derive(Clone, Copy)]
+struct Scan {
+    win: Rect,
+    origin: (f32, f32),
+    reach: f32, // the radius that covers all of the window, wake included
+    t: f32,     // 0..1 along the spread
+    out: bool,  // drawing back
+    drawn: f32, // the radius last drawn
+}
+
+impl Scan {
+    fn radius(&self) -> f32 {
+        // fast out of the corner, gliding to a stop; drawing back, it speeds up into the corner
+        self.reach * if self.out { self.t * self.t * (3.0 - 2.0 * self.t) } else { 1.0 - (1.0 - self.t).powi(4) }
+    }
+}
 
 /// A 32-bit top-down DIB with a memory DC: pixels can be read and written directly.
 struct Surface {
@@ -116,6 +160,18 @@ struct Snip {
     back: Surface, // one strip of the window, drawn and blitted, then reused
     strip_y: i32,  // the screen row the strip starts at
     sel: Option<Rect>,
+    windows: Vec<Win>,   // the windows on screen as it was grabbed, the front one first
+    hover: Option<usize>, // the window whose badge is under the pointer
+    window_text: &'static str, // the pill's text, "{}" for the window's title
+    icon_n: i32,         // the icons' side, device px
+    glyphs_badge: [Option<TextBmp>; 2], // the badge's window and camera, from Windows' icon font
+    bscale: f32,         // device px per logical unit for the badges: the DPI, grown on a tall screen
+    snap: Option<Rect>,  // the window the selection takes instead of itself
+    scan: Option<Scan>,  // the blue over it
+    scan_out: Option<Scan>, // the blue leaving the window snapped before
+    clock: f32,          // seconds the overlay has been up: the badges' loop
+    loop_drawn: (f32, f32), // the loop's look (drawing, flash) last drawn: still in between changes
+    skipped: bool,       // the last frame gave way to input
     anchor: (i32, i32),
     dragging: bool,
     drawn: Option<Rect>, // area covered by the last selection decoration
@@ -130,6 +186,7 @@ struct Snip {
     label_p: f32, // size label and corner handles of the current selection
     fly: Option<Fly>, // the copied part shrinking toward the capsule
     target: (f32, f32), // where the capsule's icon sits (overlay coordinates)
+    origin: (i32, i32), // the virtual screen's top left: overlay (0, 0) on the screen
     last: Instant,
     pending: Vec<Rect>, // what has to be redrawn
 }
@@ -158,16 +215,16 @@ fn ease_out(t: f32) -> f32 {
 // ---- start / finish --------------------------------------------------------
 
 /// Grabs the screen and puts the selection overlay on top of it.
-pub unsafe fn start(main: HWND, hint: &str) {
+pub unsafe fn start(main: HWND, hint: &str, window_text: &'static str) {
     if ACTIVE.swap(true, SeqCst) {
         return;
     }
-    if !open(main.0 as isize, hint) {
+    if !open(main.0 as isize, hint, window_text) {
         ACTIVE.store(false, SeqCst);
     }
 }
 
-unsafe fn open(main: isize, hint: &str) -> bool {
+unsafe fn open(main: isize, hint: &str, window_text: &'static str) -> bool {
     let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
     let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
     if w <= 0 || h <= 0 {
@@ -175,6 +232,11 @@ unsafe fn open(main: isize, hint: &str) -> bool {
     }
     let (Some(orig), Some(back)) = (Surface::new(w, h), Surface::new(w, STRIP_H)) else { return false };
 
+    let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
+    // the badges grow with the screen like the capsule's panels: 1.0 up to 1080 logical px tall, 1.33 at 1440
+    let bscale = scale * (GetSystemMetrics(SM_CYSCREEN) as f32 / scale / 1080.0).fclamp(1.0, 1.6);
+    let icon_n = (ICON_PX * bscale).round() as i32;
+    let windows = windows_on_screen((vx, vy, w, h), bscale, icon_n);
     let screen = GetDC(None);
     let grabbed = BitBlt(orig.dc, 0, 0, w, h, screen, vx, vy, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
     ReleaseDC(None, screen);
@@ -216,7 +278,6 @@ unsafe fn open(main: isize, hint: &str) -> bool {
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
     let _ = GetMonitorInfoW(mon, &mut mi);
-    let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
     // the capsule is sized for its own monitor: with mixed scaling that is not the system's
     let (mut dpi, mut dpi_y) = (0, 0);
     let at = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_ok() { (dpi as f32 / 96.0).max(1.0) } else { scale };
@@ -232,6 +293,18 @@ unsafe fn open(main: isize, hint: &str) -> bool {
         back,
         strip_y: 0,
         sel: None,
+        windows,
+        hover: None,
+        window_text,
+        icon_n,
+        glyphs_badge: badge_glyphs(icon_n),
+        bscale,
+        snap: None,
+        scan: None,
+        scan_out: None,
+        clock: 0.0,
+        loop_drawn: (-1.0, -1.0),
+        skipped: false,
         anchor: (0, 0),
         dragging: false,
         drawn: None,
@@ -245,6 +318,7 @@ unsafe fn open(main: isize, hint: &str) -> bool {
         label_p: 0.0,
         fly: None,
         target: (cx, cy_target),
+        origin: (vx, vy),
         last: Instant::now(),
         pending: Vec::new(),
     });
@@ -257,6 +331,11 @@ unsafe fn open(main: isize, hint: &str) -> bool {
     SetTimer(hwnd, T_FADE, 12, None);
     s.kick();
     true
+}
+
+/// The overlay's window while it is up.
+pub fn window() -> Option<HWND> {
+    snip().map(|s| s.hwnd)
 }
 
 /// Escape / right click.
@@ -296,24 +375,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let Some(s) = snip() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
     match msg {
+        WM_LBUTTONDOWN if !s.leaving && s.fly.is_none() && s.hover.is_some() => {
+            let r = s.windows[s.hover.unwrap()].rect;
+            s.hover = None;
+            s.take_window(r); // the badge: the whole window
+        }
         WM_LBUTTONDOWN if !s.leaving && s.fly.is_none() => {
             SetCapture(hwnd);
             s.anchor = (x.clamp(0, s.w - 1), y.clamp(0, s.h - 1));
             s.dragging = true;
         }
         WM_MOUSEMOVE if s.dragging => s.drag_to(x, y),
+        WM_MOUSEMOVE if !s.leaving && s.fly.is_none() && s.sel.is_none() => s.hover_at(x, y),
         WM_LBUTTONUP if s.dragging => {
             let _ = ReleaseCapture();
             s.dragging = false;
-            match s.sel.filter(|r| r.2 - r.0 >= MIN_SIDE && r.3 - r.1 >= MIN_SIDE) {
-                Some(r) => s.copy(r),
-                None => s.set_selection(None), // a click: start over
+            match (s.snap, s.sel.filter(|r| r.2 - r.0 >= MIN_SIDE && r.3 - r.1 >= MIN_SIDE)) {
+                (Some(win), _) => s.take_window(win),
+                (None, Some(r)) => s.copy(r),
+                (None, None) => s.set_selection(None), // a click: start over
             }
         }
         WM_RBUTTONDOWN => s.leave(),
         WM_KEYDOWN if wp.0 == VK_ESC => s.leave(),
         WM_SETCURSOR => {
-            SetCursor(LoadCursorW(None, IDC_CROSS).unwrap_or_default());
+            SetCursor(LoadCursorW(None, if s.hover.is_some() { IDC_HAND } else { IDC_CROSS }).unwrap_or_default());
             return LRESULT(1);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -336,7 +422,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SNIP_FRAME => {
             BEAT_PENDING.store(false, Release);
-            s.animate();
+            // a frame message would come before the mouse every time (posted messages go first): with input
+            // waiting, one frame lets it through, so a drag or a hover never lags behind the animations
+            let waiting = (GetQueueStatus(QS_MOUSE | QS_KEY) >> 16) != 0;
+            if waiting && !s.skipped {
+                s.skipped = true;
+            } else {
+                s.skipped = false;
+                s.animate();
+            }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -371,19 +465,274 @@ impl Snip {
         if self.sel != Some(sel) {
             if self.sel.is_none() {
                 self.label_p = 0.0; // a new selection: its label and handles pop in
+                self.badges_dirty(); // the badges step aside while you drag
                 self.kick();
             }
             self.set_selection(Some(sel));
         }
     }
 
+    /// The pointer moved with nothing selected: a badge under it opens and its window turns blue.
+    fn hover_at(&mut self, x: i32, y: i32) {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let at = (0..self.windows.len()).find(|&i| {
+            self.badge_shape(i).is_some_and(|(l, t, r, b)| rrect(px - (l + r) / 2.0, py - (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0, (b - t) / 2.0) <= 0.0)
+        });
+        if at == self.hover {
+            return;
+        }
+        self.hover = at;
+        if let Some(w) = at.map(|i| &mut self.windows[i]).filter(|w| w.label.is_none()) {
+            let title: String = if w.title.chars().count() > 40 { w.title.chars().take(39).chain(['…']).collect() } else { w.title.clone() };
+            w.label = raster(&self.window_text.replace("{}", &title), (-50.0 * self.bscale / self.scale) as i32, 600);
+        }
+        let old = self.drawn;
+        self.set_snap(at.map(|i| self.windows[i].rect));
+        let now = self.deco_rect();
+        self.drawn = self.snap.map(|_| now);
+        self.pending.push(old.map_or(now, |o| union(o, now)));
+        self.pending.push(self.hint_dirty());
+        self.badges_dirty();
+        self.flush();
+        self.kick();
+    }
+
+    /// The badge of window `i` as drawn now (x0, y0, x1, y1), if it has one.
+    fn badge_shape(&self, i: usize) -> Option<(f32, f32, f32, f32)> {
+        let w = &self.windows[i];
+        let (cx, cy) = w.badge?;
+        let (r, k) = (BADGE_R * self.bscale, self.bscale);
+        let full = w.label.as_ref().map_or(2.0 * r, |t| 16.0 * k + t.size().0 * self.scale + 6.0 * k + 2.0 * r);
+        // a spring: it opens a little past its width and settles; it closes straight
+        let e = if self.hover == Some(i) { ease_out_spring(w.open) } else { ease_out(w.open) };
+        let width = (2.0 * r + (full - 2.0 * r) * e).max(2.0 * r);
+        Some((cx + r - width, cy - r, cx + r, cy + r))
+    }
+
+    /// Where badge `i` may be drawn, opened all the way, shadow and flash included.
+    fn badge_dirty(&self, i: usize) -> Option<Rect> {
+        let w = &self.windows[i];
+        let (cx, cy) = w.badge?;
+        let (r, m) = (BADGE_R * self.bscale, 22.0 * self.bscale);
+        let full = w.label.as_ref().map_or(2.0 * r, |t| 30.0 * self.bscale + t.size().0 * self.scale + 2.0 * r);
+        Some(((cx + r - full - m) as i32, (cy - r - m) as i32, (cx + r + m).ceil() as i32, (cy + r + m).ceil() as i32))
+    }
+
+    /// A closed badge with its flash: what its loop redraws.
+    fn badge_core(&self, i: usize) -> Option<Rect> {
+        let (cx, cy) = self.windows[i].badge?;
+        let m = (BADGE_R + 22.0) * self.bscale;
+        Some(((cx - m) as i32, (cy - m) as i32, (cx + m).ceil() as i32, (cy + m).ceil() as i32))
+    }
+
+    fn badges_dirty(&mut self) {
+        for i in 0..self.windows.len() {
+            if let Some(r) = self.badge_dirty(i) {
+                self.pending.push(r);
+            }
+        }
+    }
+
+    /// A badge: a black circle with a window that turns into a camera (its flash going off) and back; hovered,
+    /// a pill with the window's own icon and the text.
+    fn badge(&self, i: usize, d: Rect) {
+        let Some((l, t, r, b)) = self.badge_shape(i) else { return };
+        let w = &self.windows[i];
+        let k = self.bscale;
+        let rad = (b - t) / 2.0;
+        let (cx, cy) = (r - rad, (t + b) / 2.0);
+        let hover = ease_out((w.open * 1.6).min(1.0)); // the icon swaps early in the opening
+        let (glyph, flash) = loop_at(self.clock); // every badge in step: one look, not a crowd
+        let flash = flash * (1.0 - hover);
+        // the flash: a soft white bloom around the circle
+        if flash > 0.0 {
+            let reach = rad + 18.0 * k;
+            let area = ((cx - reach) as i32, (cy - reach) as i32, (cx + reach).ceil() as i32, (cy + reach).ceil() as i32);
+            self.each_px(area, d, |px, x, y| {
+                let dist = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                let grow = rad + 14.0 * k * (1.0 - flash);
+                mix(px, WHITE, (1.0 - sstep(rad - 2.0, grow + 6.0 * k, dist)) * flash * 0.45);
+            });
+        }
+        self.pill((l as i32, t as i32, r.ceil() as i32, b.ceil() as i32), d, 1.0);
+        if let Some(text) = w.label.as_ref().filter(|_| w.open > 0.2) {
+            let a = ease_out((w.open - 0.2) / 0.8);
+            let clip = (d.0.max(l as i32 + (8.0 * k) as i32), d.1, d.2.min((cx - rad) as i32), d.3);
+            self.blit_text(text, l + 16.0 * k + (1.0 - a) * 10.0 * k, cy, clip, a);
+        }
+        // the window and the camera giving way to the app's icon as it opens
+        if hover < 1.0 {
+            let (shrink, fade) = (1.0 - 0.3 * hover, 1.0 - hover);
+            if glyph < 1.0 {
+                // the window shrinks away as the camera springs in, a little big, and settles
+                self.badge_glyph(0, cx, cy, shrink * (1.0 - 0.3 * glyph), fade * (1.0 - glyph), d);
+            }
+            if glyph > 0.0 {
+                self.badge_glyph(1, cx, cy, shrink * (0.7 + 0.3 * ease_out_back(glyph)), fade * glyph * (1.0 + 0.4 * flash).min(1.0), d);
+            }
+        }
+        if hover > 0.0 {
+            let n = self.icon_n as f32;
+            let size = n * (0.6 + 0.4 * ease_out_back(hover));
+            if w.icon.is_empty() {
+                self.badge_glyph(0, cx, cy, size / n, hover, d); // no icon of its own: the window
+                return;
+            }
+            let (x0, y0) = (cx - size / 2.0, cy - size / 2.0);
+            let area = (x0.floor() as i32, y0.floor() as i32, (x0 + size).ceil() as i32, (y0 + size).ceil() as i32);
+            let m = self.icon_n;
+            self.each_px(area, d, |px, x, y| {
+                let (u, v) = (((x as f32 + 0.5 - x0) * n / size) as i32, ((y as f32 + 0.5 - y0) * n / size) as i32);
+                if u < 0 || v < 0 || u >= m || v >= m {
+                    return;
+                }
+                let p = w.icon[(v * m + u) as usize];
+                let a = ((p >> 24) as f32 * hover) as u32;
+                if a == 0 {
+                    return;
+                }
+                let f = |shift: u32| {
+                    let (dst, src) = ((*px >> shift) & 0xFF, ((p >> shift) & 0xFF) * a / 255);
+                    ((dst * (255 - a)) / 255 + src).min(255) << shift
+                };
+                *px = f(16) | f(8) | f(0);
+            });
+        }
+    }
+
+    /// The badge's drawing `which` (0 = the window, 1 = the camera), white, centered on (cx, cy), `zoom` times
+    /// its size, box filtered from the finer raster so its lines stay smooth.
+    fn badge_glyph(&self, which: usize, cx: f32, cy: f32, zoom: f32, alpha: f32, d: Rect) {
+        let Some(t) = self.glyphs_badge[which].as_ref().filter(|_| alpha > 0.0 && zoom > 0.05) else { return };
+        let k = TEXT_R / zoom; // raster px per screen px
+        let (w, h) = (t.w as f32 / k, t.h as f32 / k);
+        let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
+        let q = k * 0.25;
+        self.each_px((x0.floor() as i32, y0.floor() as i32, (x0 + w).ceil() as i32, (y0 + h).ceil() as i32), d, |px, x, y| {
+            let (u, v) = ((x as f32 + 0.5 - x0) * k, (y as f32 + 0.5 - y0) * k);
+            let c = (t.sample(u - q, v - q) + t.sample(u + q, v - q) + t.sample(u - q, v + q) + t.sample(u + q, v + q)) * 0.25;
+            mix(px, WHITE, c * alpha);
+        });
+    }
+
+    /// Snaps to `snap` (or lets go): the blue spreads over the new window and draws back from the old one.
+    fn set_snap(&mut self, snap: Option<Rect>) {
+        if snap == self.snap {
+            return;
+        }
+        if let Some(mut old) = self.scan.take() {
+            old.out = true;
+            old.t = old.t.min(1.0);
+            if let Some(gone) = self.scan_out.replace(old) {
+                self.pending.push(grow(gone.win, 4)); // a third one: gone at once
+            }
+        }
+        if let Some(win) = snap {
+            self.scan = match self.scan_out.filter(|o| o.win == win) {
+                Some(mut back) => {
+                    self.scan_out = None; // the same window again: the blue turns around
+                    back.out = false;
+                    // the same radius on the way out
+                    let r = back.radius() / back.reach;
+                    back.t = 1.0 - (1.0 - r).max(0.0).powf(0.25);
+                    Some(back)
+                }
+                None => {
+                    let origin = self.windows.iter().find(|w| w.rect == win).and_then(|w| w.badge).unwrap_or((win.2 as f32 - 1.0, win.1 as f32));
+                    let far = [(win.0, win.1), (win.2, win.1), (win.0, win.3), (win.2, win.3)]
+                        .iter()
+                        .map(|&(x, y)| (x as f32 - origin.0).hypot(y as f32 - origin.1))
+                        .fold(0.0f32, f32::max);
+                    Some(Scan { win, origin, reach: far + SCAN_BAND * self.bscale + 4.0, t: 0.0, out: false, drawn: 0.0 })
+                }
+            };
+        }
+        self.snap = snap;
+        self.kick();
+    }
+
+    /// The rows of `scan`'s window whose look depends on the radius between `r0` and `r1`, as strips.
+    fn scan_dirty(&mut self, scan: &Scan, r0: f32, r1: f32) {
+        let band = SCAN_BAND * self.bscale;
+        let (lo, hi) = ((r0.min(r1) - band - 2.0).max(0.0), r0.max(r1) + 3.0);
+        let win = grow(scan.win, 4);
+        let (ox, oy) = scan.origin;
+        let mut y = win.1;
+        while y < win.3 {
+            let y1 = (y + 24).min(win.3);
+            // the nearest and farthest rows of the strip from the origin
+            let (near, far) = if (oy as i32) < y { (y as f32 - oy, y1 as f32 - oy) } else if (oy as i32) >= y1 { (oy - y1 as f32, oy - y as f32) } else { (0.0, (oy - y as f32).max(y1 as f32 - oy)) };
+            if near <= hi {
+                let outer = (hi * hi - near * near).max(0.0).sqrt();
+                let inner = (lo * lo - far * far).max(0.0).sqrt();
+                for (a, b) in [(ox - outer, ox - inner), (ox + inner, ox + outer)] {
+                    let (a, b) = ((a.floor() as i32).max(win.0), (b.ceil() as i32 + 1).min(win.2));
+                    if a < b {
+                        self.pending.push((a, y, b, y1));
+                    }
+                }
+            }
+            y = y1;
+        }
+    }
+
+    /// The scan over row `y` of the strip line `line` (screen pixels `from`, already dimmed in `line`).
+    #[inline]
+    fn scan_row(&self, scan: &Scan, y: i32, d: Rect, line: &mut [u32], from: &[u32]) {
+        let win = scan.win;
+        if y < win.1 || y >= win.3 {
+            return;
+        }
+        let (r, band) = (scan.radius(), SCAN_BAND * self.bscale);
+        let (ox, oy) = scan.origin;
+        let dy = y as f32 + 0.5 - oy;
+        if dy.abs() > r + 1.0 {
+            return;
+        }
+        let (x0, x1) = (win.0.max(d.0), win.2.min(d.2));
+        let settled = if r - band > dy.abs() { ((r - band).powi(2) - dy * dy).sqrt() } else { -1.0 };
+        let edge = (r * r - dy * dy).max(0.0).sqrt() + 1.0;
+        let base = (SCAN_BASE * 256.0) as u32;
+        // inside the wake's end every pixel is the same blue: a straight run
+        let (sa, sb) = ((ox - settled).ceil() as i32, (ox + settled).floor() as i32);
+        let (ea, eb) = ((ox - edge).floor() as i32, (ox + edge).ceil() as i32);
+        for x in x0.max(ea)..x1.min(eb) {
+            let i = x as usize;
+            if x >= sa && x < sb {
+                line[i] = tinted(from[i], base);
+                continue;
+            }
+            let dist = (x as f32 + 0.5 - ox).hypot(dy);
+            let behind = r - dist; // how far behind the front
+            if behind < -1.0 {
+                continue;
+            }
+            let wake = (1.0 - behind / band).max(0.0);
+            let a = SCAN_BASE + SCAN_WAKE * wake * wake + SCAN_FRONT * (1.0 - behind / (2.5 * self.bscale)).max(0.0);
+            let lit = tinted(from[i], (a.min(1.0) * 256.0) as u32);
+            line[i] = if behind >= 0.0 { lit } else { blend(line[i], lit, ((behind + 1.0) * 256.0) as u32) };
+        }
+    }
+
+    /// What letting go would take: the snapped window, else the rectangle.
+    fn shown(&self) -> Option<Rect> {
+        self.snap.or(self.sel)
+    }
+
     /// Redraws just the part of the screen the change touches.
     fn set_selection(&mut self, sel: Option<Rect>) {
         let old = self.drawn;
         self.sel = sel;
+        if sel.is_none() {
+            self.set_snap(None);
+        }
         let now = self.deco_rect();
         self.drawn = sel.map(|_| now);
-        self.pending.push(old.map_or(now, |o| union(o, now)));
+        // snapped, the drag itself is not drawn: while the snap and its label stay, there is nothing to redraw
+        // (a whole window each mouse move otherwise)
+        if self.snap.is_none() || old != self.drawn {
+            self.pending.push(old.map_or(now, |o| union(o, now)));
+        }
         if sel.is_none() {
             self.pending.push(self.hint_dirty());
             self.kick(); // the hint comes back
@@ -398,7 +747,7 @@ impl Snip {
         self.last = now;
         let mut busy = false;
 
-        let want = if self.sel.is_none() && !self.leaving && self.fly.is_none() { 1.0 } else { 0.0 };
+        let want = if self.shown().is_none() && !self.leaving && self.fly.is_none() { 1.0 } else { 0.0 };
         if self.hint_p != want {
             self.hint_p = if want > self.hint_p { (self.hint_p + dt / 0.40).min(1.0) } else { (self.hint_p - dt / 0.14).max(0.0) };
             self.pending.push(self.hint_dirty());
@@ -409,6 +758,46 @@ impl Snip {
             busy = true;
             if let Some(d) = self.drawn {
                 self.pending.push(d);
+            }
+        }
+        self.clock += dt;
+        let badges_up = self.sel.is_none() && self.fly.is_none() && !self.leaving;
+        // the loop holds still most of the time: the badges are redrawn only while their look changes
+        let look = loop_at(self.clock);
+        let looked = badges_up && look != self.loop_drawn;
+        if looked {
+            self.loop_drawn = look;
+        }
+        busy |= badges_up && self.windows.iter().any(|w| w.badge.is_some()); // the loop's clock runs on
+        for i in 0..self.windows.len() {
+            let want = if self.hover == Some(i) { 1.0 } else { 0.0 };
+            let w = &mut self.windows[i];
+            if w.open != want {
+                w.open = if want > w.open { (w.open + dt / 0.34).min(1.0) } else { (w.open - dt / 0.18).max(0.0) };
+                busy = true;
+                if let Some(r) = self.badge_dirty(i) {
+                    self.pending.push(r); // opening or closing: the whole pill
+                }
+            } else if looked && w.open == 0.0 {
+                if let Some(r) = self.badge_core(i) {
+                    self.pending.push(r); // a circle: just it and its flash
+                }
+            }
+        }
+        for out in [false, true] {
+            let Some(mut scan) = (if out { self.scan_out } else { self.scan }) else { continue };
+            busy = true;
+            scan.t = if out { (scan.t - dt / SCAN_OUT_S).max(0.0) } else { (scan.t + dt / SCAN_IN_S).min(1.0) };
+            let (r0, r1) = (scan.drawn, scan.radius());
+            if r0 != r1 {
+                self.scan_dirty(&scan, r0, r1);
+            }
+            scan.drawn = r1;
+            let done = out && scan.t <= 0.0;
+            if out {
+                self.scan_out = (!done).then_some(scan);
+            } else {
+                self.scan = Some(scan);
             }
         }
         if let Some(mut f) = self.fly {
@@ -435,8 +824,16 @@ impl Snip {
     }
 
     fn flush(&mut self) {
-        for r in std::mem::take(&mut self.pending) {
-            self.draw(r);
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
+        unsafe {
+            let dc = GetDC(self.hwnd); // once for all of them
+            for r in pending {
+                self.draw_on(dc, r);
+            }
+            ReleaseDC(self.hwnd, dc);
         }
     }
 
@@ -480,7 +877,7 @@ impl Snip {
 
     /// Everything that is drawn for the current selection: border, handles, size label, shadows.
     fn deco_rect(&self) -> Rect {
-        match self.sel {
+        match self.shown() {
             Some(s) => {
                 let l = self.label_rect(s);
                 let m = (14.0 * self.scale) as i32;
@@ -492,21 +889,25 @@ impl Snip {
 
     /// Draws `r` (clipped to the screen) strip by strip and puts each strip on the window.
     fn draw(&mut self, r: Rect) {
+        unsafe {
+            let dc = GetDC(self.hwnd);
+            self.draw_on(dc, r);
+            ReleaseDC(self.hwnd, dc);
+        }
+    }
+
+    unsafe fn draw_on(&mut self, dc: HDC, r: Rect) {
         let r = (r.0.max(0), r.1.max(0), r.2.min(self.w), r.3.min(self.h));
         if r.0 >= r.2 || r.1 >= r.3 {
             return;
         }
-        unsafe {
-            let dc = GetDC(self.hwnd);
-            let mut y = r.1;
-            while y < r.3 {
-                let strip = (r.0, y, r.2, (y + STRIP_H).min(r.3));
-                self.strip_y = y;
-                self.render(strip);
-                let _ = BitBlt(dc, strip.0, strip.1, strip.2 - strip.0, strip.3 - strip.1, self.back.dc, strip.0, 0, SRCCOPY);
-                y = strip.3;
-            }
-            ReleaseDC(self.hwnd, dc);
+        let mut y = r.1;
+        while y < r.3 {
+            let strip = (r.0, y, r.2, (y + STRIP_H).min(r.3));
+            self.strip_y = y;
+            self.render(strip);
+            let _ = BitBlt(dc, strip.0, strip.1, strip.2 - strip.0, strip.3 - strip.1, self.back.dc, strip.0, 0, SRCCOPY);
+            y = strip.3;
         }
     }
 
@@ -520,16 +921,23 @@ impl Snip {
             for (o, &p) in back[out + d.0 as usize..out + d.2 as usize].iter_mut().zip(&orig[row + d.0 as usize..row + d.2 as usize]) {
                 *o = dimmed(p);
             }
-            if let Some(s) = self.sel.filter(|s| y >= s.1 && y < s.3) {
+            if let Some(s) = self.sel.filter(|s| self.snap.is_none() && y >= s.1 && y < s.3) {
                 let (x0, x1) = (s.0.max(d.0), s.2.min(d.2));
                 if x0 < x1 {
                     back[out + x0 as usize..out + x1 as usize].copy_from_slice(&orig[row + x0 as usize..row + x1 as usize]);
                 }
             }
+            // the blue: the window leaving first, then the one coming
+            for scan in [self.scan_out, self.scan].iter().flatten() {
+                self.scan_row(scan, y, d, &mut back[out..out + w], &orig[row..row + w]);
+            }
         }
-        match self.sel {
+        match self.shown() {
             Some(s) => {
-                self.border(s, d);
+                match self.scan.filter(|_| self.snap.is_some()) {
+                    Some(scan) => self.border_lit(&scan, d),
+                    None => self.border(s, d, WHITE),
+                }
                 self.handles(s, d);
                 let (r, alpha) = self.springy_pill(self.label_rect(s), self.label_p, 8.0, d);
                 let (x, cy) = (r.0 as f32 + 14.0 * self.scale, (r.1 + r.3) as f32 / 2.0);
@@ -540,6 +948,14 @@ impl Snip {
                 if let Some(h) = self.hint.as_ref().filter(|_| self.hint_p > 0.0) {
                     let (r, alpha) = self.springy_pill(self.hint_rect(), self.hint_p, -34.0, d);
                     self.blit_text(h, r.0 as f32 + 22.0 * self.scale, (r.1 + r.3) as f32 / 2.0, d, alpha);
+                }
+            }
+        }
+        if self.sel.is_none() && self.fly.is_none() {
+            // back to front: a badge in front covers one behind it
+            for i in (0..self.windows.len()).rev() {
+                if self.badge_dirty(i).is_some_and(|b| b.0 < d.2 && b.2 > d.0 && b.1 < d.3 && b.3 > d.1) {
+                    self.badge(i, d);
                 }
             }
         }
@@ -617,8 +1033,24 @@ impl Snip {
         }
     }
 
-    /// White 2 px line just outside the selection.
-    fn border(&self, s: Rect, d: Rect) {
+    /// The snapped window's blue line, drawn as far as the scan has come.
+    fn border_lit(&self, scan: &Scan, d: Rect) {
+        let r = scan.radius();
+        let s = scan.win;
+        let (cx, cy) = ((s.0 + s.2) as f32 / 2.0, (s.1 + s.3) as f32 / 2.0);
+        let (hw, hh) = ((s.2 - s.0) as f32 / 2.0, (s.3 - s.1) as f32 / 2.0);
+        self.each_px((s.0 - 3, s.1 - 3, s.2 + 3, s.3 + 3), d, |px, x, y| {
+            if y >= s.1 + 2 && y < s.3 - 2 && x >= s.0 + 2 && x < s.2 - 2 {
+                return;
+            }
+            let reached = ((r - (x as f32 + 0.5 - scan.origin.0).hypot(y as f32 + 0.5 - scan.origin.1)) + 1.0).fclamp(0.0, 1.0);
+            let dist = rrect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, hw, hh, 0.0);
+            mix(px, BLUE, cov((dist - 1.0).abs() - 1.0, 1.0) * 0.55 * reached);
+        });
+    }
+
+    /// A 2 px line just outside the selection.
+    fn border(&self, s: Rect, d: Rect, color: [f32; 3]) {
         let (cx, cy) = ((s.0 + s.2) as f32 / 2.0, (s.1 + s.3) as f32 / 2.0);
         let (hw, hh) = ((s.2 - s.0) as f32 / 2.0, (s.3 - s.1) as f32 / 2.0);
         self.each_px((s.0 - 3, s.1 - 3, s.2 + 3, s.3 + 3), d, |px, x, y| {
@@ -626,7 +1058,7 @@ impl Snip {
                 return; // the inside of the rectangle is left alone
             }
             let dist = rrect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, hw, hh, 0.0);
-            mix(px, WHITE, cov((dist - 1.0).abs() - 1.0, 1.0) * 0.95);
+            mix(px, color, cov((dist - 1.0).abs() - 1.0, 1.0) * 0.95);
         });
     }
 
@@ -718,12 +1150,63 @@ impl Snip {
         let (dw, dh) = (lw * self.scale, lh * self.scale);
         let (top, k) = (cy - dh / 2.0, TEXT_R / self.scale);
         let area = (x.floor() as i32, top.floor() as i32, (x + dw).ceil() as i32, (top + dh).ceil() as i32);
+        // the raster is TEXT_R times finer than the screen: each pixel averages four bilinear taps (a box over
+        // its whole footprint), not one point of it, or the edges go jagged
+        let q = k * 0.25;
         self.each_px(area, d, |target, px, y| {
-            mix(target, WHITE, t.sample((px as f32 + 0.5 - x) * k, (y as f32 + 0.5 - top) * k).powf(0.85) * alpha);
+            let (u, v) = ((px as f32 + 0.5 - x) * k, (y as f32 + 0.5 - top) * k);
+            let c = (t.sample(u - q, v - q) + t.sample(u + q, v - q) + t.sample(u - q, v + q) + t.sample(u + q, v + q)) * 0.25;
+            mix(target, WHITE, c.powf(0.85) * alpha);
         });
     }
 
     // ---- result ---------------------------------------------------------------
+
+    /// Takes the window at `win` alone: what lies over it (another window, a popup) stays out of the picture.
+    fn take_window(&mut self, win: Rect) {
+        if let Some(i) = self.windows.iter().position(|w| w.rect == win) {
+            unsafe { self.own_pixels(i) };
+        }
+        self.copy(win);
+    }
+
+    /// Draws window `i` itself into the screen grab where it sits (PrintWindow with its full content, as the
+    /// compositor has it: browsers and other GPU-drawn windows too), covering whatever was in front of it.
+    /// False, and the grab left as it was, when the window cannot draw itself so (hung, or all black:
+    /// protected content, some games).
+    unsafe fn own_pixels(&mut self, i: usize) -> bool {
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        let (hwnd, at) = (HWND(self.windows[i].hwnd as _), self.windows[i].rect);
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false; // it would never answer
+        }
+        let mut full = RECT::default();
+        if GetWindowRect(hwnd, &mut full).is_err() || full.right <= full.left || full.bottom <= full.top {
+            return false;
+        }
+        let (fw, fh) = (full.right - full.left, full.bottom - full.top);
+        let Some(own) = Surface::new(fw, fh) else { return false };
+        const PW_RENDERFULLCONTENT: u32 = 2;
+        if !PrintWindow(hwnd, own.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+            return false;
+        }
+        let src = own.pixels();
+        if src.iter().step_by(61).all(|&p| p & 0x00FF_FFFF == 0) {
+            return false; // nothing came: keep what the screen showed
+        }
+        // its visible frame (`at`, overlay coordinates) inside the picture of the whole window
+        let (dx, dy) = (self.origin.0 - full.left, self.origin.1 - full.top);
+        let (w, dst) = (self.w as usize, self.orig.pixels());
+        for y in at.1..at.3 {
+            let (sy, sx0, sx1) = (y + dy, at.0 + dx, at.2 + dx);
+            if sy < 0 || sy >= fh || sx0 < 0 || sx1 > fw {
+                continue;
+            }
+            let from = &src[(sy * fw + sx0) as usize..(sy * fw + sx1) as usize];
+            dst[y as usize * w + at.0 as usize..y as usize * w + at.2 as usize].copy_from_slice(from);
+        }
+        true
+    }
 
     /// Puts the selected part on the clipboard (as a bottom-up 24-bit bitmap) and fades out.
     fn copy(&mut self, r: Rect) {
@@ -765,11 +1248,149 @@ impl Snip {
         // the selection lets go of the screen and flies to the capsule
         self.pending.push(self.drawn.unwrap_or(r));
         self.drawn = None;
-        self.sel = None;
+        (self.sel, self.snap, self.scan, self.scan_out) = (None, None, None, None);
+        self.badges_dirty();
         self.fly = Some(Fly { from: r, t: 0.0, shown: None, told: false });
         self.last = Instant::now();
         self.kick();
     }
+}
+
+/// `a` moved toward `b` by `k`/256.
+#[inline(always)]
+fn blend(a: u32, b: u32, k: u32) -> u32 {
+    let k = k.min(256);
+    let c = |shift: u32| ((((a >> shift) & 0xFF) * (256 - k) + ((b >> shift) & 0xFF) * k) >> 8) << shift;
+    c(16) | c(8) | c(0)
+}
+
+fn grow(r: Rect, by: i32) -> Rect {
+    (r.0 - by, r.1 - by, r.2 + by, r.3 + by)
+}
+
+/// A spring settling on 1: a little past it, then back.
+fn ease_out_spring(t: f32) -> f32 {
+    let t = t.fclamp(0.0, 1.0);
+    1.0 - (-6.0 * t).exp() * (1.0 - t) * (7.5 * t).cos()
+}
+
+/// The badge's loop at `clock` seconds: which drawing shows (0 = the window, 1 = the camera, between: the
+/// change) and how bright the camera's flash is.
+fn loop_at(clock: f32) -> (f32, f32) {
+    let p = clock.rem_euclid(LOOP_S);
+    let glyph = match p {
+        p if p < 1.6 => 0.0,
+        p if p < 2.05 => ease_in_out((p - 1.6) / 0.45),
+        p if p < 3.15 => 1.0,
+        p => 1.0 - ease_in_out((p - 3.15) / 0.45),
+    };
+    // the flash goes off once the camera is there: a quick rise, a slower fade
+    let f = p - 2.15;
+    let flash = if (0.0..0.55).contains(&f) { (f / 0.06).min(1.0) * (1.0 - ((f - 0.06).max(0.0) / 0.49)).powi(2) } else { 0.0 };
+    (glyph, flash)
+}
+
+/// The badge's window (a frame with its title bar) and camera, from Windows' own icon font: Segoe Fluent Icons
+/// on Windows 11, Segoe MDL2 Assets on 10 (the same two drawings, squarer). Nothing of them is in the exe.
+fn badge_glyphs(icon_n: i32) -> [Option<TextBmp>; 2] {
+    let fluent = std::env::var_os("WINDIR").is_some_and(|w| std::path::Path::new(&w).join("Fonts").join("SegoeIcons.ttf").exists());
+    let face = if fluent { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
+    ['\u{E737}', '\u{E722}'].map(|c| crate::text::raster_face(&c.to_string(), -(icon_n * TEXT_R as i32), 400, face))
+}
+
+/// `p` moved toward BLUE by `a`/256, in integers: the whole of a big window is tinted as the scan goes over it.
+#[inline(always)]
+fn tinted(p: u32, a: u32) -> u32 {
+    let c = |shift: u32, to: u32| {
+        let from = (p >> shift) & 0xFF;
+        ((from * (256 - a) + to * a) >> 8) << shift
+    };
+    c(16, BLUE[0] as u32) | c(8, BLUE[1] as u32) | c(0, BLUE[2] as u32)
+}
+
+/// The windows a screenshot could take whole, in overlay coordinates and clipped to it, the front one first:
+/// visible, not minimized, not hidden by the system (cloaked), not a tool window, not the desktop or the
+/// taskbar, not this app's own. Those whose top right corner is not under another get a badge, with their icon.
+unsafe fn windows_on_screen(screen: Rect, bscale: f32, icon_n: i32) -> Vec<Win> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+    struct Found {
+        list: Vec<(HWND, Rect)>,
+        screen: Rect, // x, y, width, height of the virtual screen
+        me: u32,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp.0 as *mut Found);
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || tool || pid == f.me {
+            return TRUE;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return TRUE;
+        }
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return TRUE;
+        }
+        // the frame without its invisible resize border and shadow
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            let _ = GetWindowRect(hwnd, &mut r);
+        }
+        let (sx, sy, sw, sh) = f.screen;
+        let r = ((r.left - sx).max(0), (r.top - sy).max(0), (r.right - sx).min(sw), (r.bottom - sy).min(sh));
+        if r.2 - r.0 >= SNAP_MIN && r.3 - r.1 >= SNAP_MIN {
+            f.list.push((hwnd, r));
+        }
+        TRUE
+    }
+    let mut found = Found { list: Vec::new(), screen, me: windows::Win32::System::Threading::GetCurrentProcessId() };
+    let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut Found as isize));
+    let (radius, inset) = (BADGE_R * bscale, BADGE_IN * bscale);
+    let mut out = Vec::with_capacity(found.list.len());
+    for (i, &(hwnd, r)) in found.list.iter().enumerate() {
+        let mut title = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+        let title = String::from_utf16_lossy(&title[..n]).trim().to_string();
+        let (cx, cy) = (r.2 as f32 - inset - radius, r.1 as f32 + inset + radius);
+        let wide = (r.2 - r.0) as f32 > 8.0 * radius && (r.3 - r.1) as f32 > 4.0 * radius;
+        // a window in front over any of the badge's corners hides it
+        let corners = [(cx - radius, cy - radius), (cx + radius, cy - radius), (cx - radius, cy + radius), (cx + radius, cy + radius)];
+        let hidden = found.list[..i].iter().any(|&(_, f)| corners.iter().any(|&(x, y)| x >= f.0 as f32 && x < f.2 as f32 && y >= f.1 as f32 && y < f.3 as f32));
+        let badge = (wide && !hidden && !title.is_empty()).then_some((cx, cy));
+        let icon = if badge.is_some() { window_icon(hwnd, icon_n) } else { Vec::new() };
+        out.push(Win { hwnd: hwnd.0 as isize, rect: r, title, icon, badge, label: None, open: 0.0 });
+    }
+    out
+}
+
+/// The window's icon drawn at `n` px, premultiplied ARGB; empty when it has none. Drawn once on black and once
+/// on white: the difference gives the alpha of any icon, old ones with only a mask included.
+unsafe fn window_icon(hwnd: HWND, n: i32) -> Vec<u32> {
+    let ask = |kind: u32| {
+        let mut got = 0usize;
+        let _ = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 60, Some(&mut got));
+        got
+    };
+    let icon = [ask(ICON_SMALL2), ask(ICON_BIG), ask(ICON_SMALL), GetClassLongPtrW(hwnd, GCLP_HICONSM), GetClassLongPtrW(hwnd, GCLP_HICON)]
+        .into_iter()
+        .find(|&h| h != 0);
+    let (Some(icon), Some(dark), Some(light)) = (icon, Surface::new(n, n), Surface::new(n, n)) else { return Vec::new() };
+    light.pixels().fill(0x00FF_FFFF);
+    for s in [&dark, &light] {
+        let _ = DrawIconEx(s.dc, 0, 0, HICON(icon as _), n, n, 0, None, DI_NORMAL);
+    }
+    dark.pixels()
+        .iter()
+        .zip(light.pixels().iter())
+        .map(|(&k, &w)| {
+            let a = 255 - (((w >> 8) & 0xFF).saturating_sub((k >> 8) & 0xFF)).min(255);
+            a << 24 | (k & 0x00FF_FFFF)
+        })
+        .collect()
 }
 
 /// 5/8 of the brightness: x/2 + x/8 on all three channels at once.
@@ -805,23 +1426,33 @@ fn label_text(s: Rect) -> String {
 static BEAT_ON: AtomicBool = AtomicBool::new(false);
 static BEAT_PENDING: AtomicBool = AtomicBool::new(false); // a frame message is on its way
 static BEAT_TARGET: AtomicIsize = AtomicIsize::new(0);
+static BEAT_GEN: AtomicU32 = AtomicU32::new(0); // which thread is the current one: an old one ends
 
 /// While something moves, a small thread waits for each vertical blank (DwmFlush) and posts one frame to the
 /// overlay: the flight to the capsule moves in step with the display, whatever else (a video) is playing.
+///
+/// A thread left over from an overlay that closed (it may be inside DwmFlush when that happens) must not post
+/// to it: the frame would be lost with the window and BEAT_PENDING stay set, and the next overlay would get no
+/// frames at all (no hover, no drag, a copy that never flies off and never closes). So each thread has its
+/// generation and ends when it is not the current one, and a post that fails clears the flag.
 fn beat_start(hwnd: HWND) {
     BEAT_TARGET.store(hwnd.0 as isize, Relaxed);
     if BEAT_ON.swap(true, AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new().name("snip frames".into()).spawn(|| {
-        while BEAT_ON.load(Acquire) {
+    let generation = BEAT_GEN.fetch_add(1, AcqRel) + 1;
+    BEAT_PENDING.store(false, Release);
+    let _ = std::thread::Builder::new().name("snip frames".into()).spawn(move || {
+        let current = || BEAT_ON.load(Acquire) && BEAT_GEN.load(Acquire) == generation;
+        while current() {
             let before = Instant::now();
             if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() || before.elapsed() < std::time::Duration::from_micros(500) {
                 std::thread::sleep(std::time::Duration::from_millis(8)); // no compositor: a steady beat
             }
-            if !BEAT_PENDING.swap(true, AcqRel) {
-                unsafe {
-                    let _ = PostMessageW(HWND(BEAT_TARGET.load(Relaxed) as _), WM_SNIP_FRAME, WPARAM(0), LPARAM(0));
+            if current() && !BEAT_PENDING.swap(true, AcqRel) {
+                let posted = unsafe { PostMessageW(HWND(BEAT_TARGET.load(Relaxed) as _), WM_SNIP_FRAME, WPARAM(0), LPARAM(0)) };
+                if posted.is_err() {
+                    BEAT_PENDING.store(false, Release); // the window is gone: nothing will clear it
                 }
             }
         }
@@ -830,5 +1461,6 @@ fn beat_start(hwnd: HWND) {
 
 fn beat_stop() {
     BEAT_ON.store(false, Release);
+    BEAT_GEN.fetch_add(1, AcqRel);
     BEAT_PENDING.store(false, Release);
 }

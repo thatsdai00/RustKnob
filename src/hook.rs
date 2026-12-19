@@ -131,12 +131,41 @@ fn button(msg: u32, mouse_data: u32) -> Option<(usize, bool)> {
     }
 }
 
-pub unsafe fn install(hinst: HINSTANCE, hwnd: HWND) -> [Option<HHOOK>; 2] {
+/// Our own key presses (the Start-menu mask) carry this, so the hook knows them from everyone else's.
+const OURS: usize = 0x524B_4E42; // "RKNB"
+
+/// Puts the input hooks on a thread of their own, returning its id (post WM_QUIT to it to take them off).
+///
+/// Windows calls a low-level hook on the thread that set it and waits for the answer on every click and key
+/// of the whole desktop. On the UI thread a long frame (the screenshot overlay drawing a big window) made it
+/// wait: the pointer lagged, and past LowLevelHooksTimeout Windows drops the hook for good without a word,
+/// so Win+Shift+S went back to Windows' own tool and the volume keys to its popup until a restart. This
+/// thread does nothing but answer them: the procedures read atomics and post messages to the UI.
+pub fn start(hinst: HINSTANCE, hwnd: HWND) -> u32 {
     MAIN_HWND.store(hwnd.0 as isize, Relaxed);
-    [
-        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok(),
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hinst, 0).ok(),
-    ]
+    let hinst = hinst.0 as isize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("input hooks".into()).spawn(move || unsafe {
+        use windows::Win32::System::Threading::*;
+        // at the top, and never slowed by EcoQoS: it answers in microseconds, a game costs it nothing
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let full_speed = THREAD_POWER_THROTTLING_STATE { Version: THREAD_POWER_THROTTLING_CURRENT_VERSION, ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+        let _ = SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &full_speed as *const _ as *const _, std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
+        let hinst = HINSTANCE(hinst as _);
+        let hooks = [SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok(), SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hinst, 0).ok()];
+        let _ = tx.send(GetCurrentThreadId());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        for h in hooks.into_iter().flatten() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    });
+    if spawned.is_err() {
+        return 0;
+    }
+    rx.recv().unwrap_or(0)
 }
 
 unsafe fn post(msg: u32, wparam: usize, lparam: isize) {
@@ -290,7 +319,7 @@ unsafe fn typed(kb: &KBDLLHOOKSTRUCT) -> Option<u32> {
 unsafe fn mask_start_menu() {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_F24, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_F24, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } },
     };
     SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
 }
@@ -299,7 +328,9 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     if code == HC_ACTION as i32 {
         let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if pressed && kb.flags.0 & LLKHF_INJECTED.0 == 0 {
+        // keys other programs send count too (a macro keyboard's software, AutoHotkey, a remote desktop): only
+        // our own are left alone
+        if pressed && kb.dwExtraInfo != OURS {
             if kb.vkCode == VK_ESCAPE.0 as u32 && crate::snip::ACTIVE.load(Relaxed) {
                 post(WM_APP_SNIP_CANCEL, 0, 0);
                 return LRESULT(1);
