@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("RustKnobWnd");
 
 fn main() {
+    crash_log();
     let mut upload_at_start: Vec<std::path::PathBuf> = Vec::new();
     unsafe {
         match std::env::args().nth(1).as_deref() {
@@ -196,6 +197,36 @@ fn main() {
         if hooks != 0 {
             let _ = PostThreadMessageW(hooks, WM_QUIT, WPARAM(0), LPARAM(0)); // the hooks come off with their thread
         }
+    }
+}
+
+/// A crash leaves a line in %LOCALAPPDATA%\RustKnob\crash.txt: a panic with its message and place, a fault with
+/// its code and its address in the exe. Windows' own error reporting may be off (it is on some PCs), and then a
+/// crash leaves no trace anywhere else.
+fn crash_log() {
+    std::panic::set_hook(Box::new(|info| write_crash(&format!("panic: {info}"))));
+    unsafe extern "system" fn fault(e: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        let rec = &*(*e).ExceptionRecord;
+        let base = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map_or(0, |m| m.0 as usize);
+        let at = rec.ExceptionAddress as usize;
+        write_crash(&format!("fault 0x{:08X} at exe+0x{:X} (0x{at:X})", rec.ExceptionCode.0 as u32, at.wrapping_sub(base)));
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows ends the process as it would have
+    }
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(fault));
+    }
+}
+
+fn write_crash(what: &str) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("RustKnob");
+    if !dir.is_absolute() {
+        return;
+    }
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.txt")) {
+        let _ = writeln!(f, "{}-{:02}-{:02} {:02}:{:02}:{:02}  v{}  {what}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, env!("CARGO_PKG_VERSION"));
     }
 }
 
