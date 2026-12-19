@@ -6,7 +6,7 @@ device whose battery Windows shows, and any HID device that reports the standard
 file needed. Most entries were not tried on real hardware.
 
 Tested here: Razer Viper V3 Pro and MonsGeek FUN60 Max (Rongyuan receiver). The DPI cards cover Razer Viper V3 Pro,
-Logitech PRO X SUPERLIGHT 2, ATK A9 Plus, ASUS ROG Gladius III and Logitech G435 (`cards.json`).
+Logitech PRO X SUPERLIGHT 2, ATK A9 Plus and ASUS ROG Gladius III (`cards.json`).
 
 | Family file | Devices named in it | Products |
 |---|---|---|
@@ -24,7 +24,7 @@ Logitech PRO X SUPERLIGHT 2, ATK A9 Plus, ASUS ROG Gladius III and Logitech G435
 | `aula-x9` | AULA X9 Ultra / V9 | 1 product id |
 | `barracuda-pro` | Razer Barracuda Pro | 1 product id |
 | `beitong` | BEITONG KP20, BEITONG KP40D | 2 product ids |
-| `cards` | Viper V3 Pro, Superlight 2, ATK A9 Plus, G435, ROG Gladius III | 52 product ids |
+| `cards` | Viper V3 Pro, Superlight 2, ATK A9 Plus, ROG Gladius III | 51 product ids |
 | `cherry` | CHERRY MX 3.0S Wireless, Cherry XTRFY wireless mouse | 3 product ids |
 | `chimera` | Chimera V2 | 1 product id |
 | `coolermaster` | Cooler Master MM731, Cooler Master MM712, Cooler Master wireless mouse | 3 product ids |
@@ -46,7 +46,6 @@ Logitech PRO X SUPERLIGHT 2, ATK A9 Plus, ASUS ROG Gladius III and Logitech G435
 | `jbl` | JBL Quantum 350 Wireless, JBL Quantum 610 Wireless, JBL Quantum 360 Wireless, JBL Quantum 650 Wireless, JBL Quantum 650X Wireless, JBL Quantum 950 Wireless, JBL Quantum 950X Wireless, JBL Quantum 520 Wireless, JBL Quantum 520X Wireless, JBL Quantum 850 Wireless | 17 product ids |
 | `keychron` | Keychron Nape Pro, Keychron mouse | 5 product ids; every product of vendor 3434, 3434 |
 | `kysona` | Redragon wireless mouse, VXE Dragonfly R1, HECATE mouse, Hitscan Hyperlight | 13 product ids; every product of vendor 3554, 373B, 3770, 33E4, 3710 |
-| `logitech-g435` | Logitech G435 | 1 product id |
 | `logitech` | Logitech wireless device, Logitech wireless device, Logitech wireless device, Logitech wireless device, Logitech wireless device, Logitech wireless device, Logitech wireless device | 13 product ids; every product of vendor 046D |
 | `machenike` | Machenike L7 | 2 product ids |
 | `maono` | MAONO PD200W | 1 product id |
@@ -86,4 +85,4 @@ Logitech PRO X SUPERLIGHT 2, ATK A9 Plus, ASUS ROG Gladius III and Logitech G435
 | `zenith` | Zenith Pro | 2 product ids |
 | `zowie` | ZOWIE EC-CW, ZOWIE DW mouse, ZOWIE U2 | 4 product ids; every product of vendor 04A5 |
 
-817 entries in 75 family files. The exact product ids are in `index.json`.
+815 entries in 74 family files. The exact product ids are in `index.json`.

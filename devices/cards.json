@@ -1,5 +1,5 @@
 {
-  "v": 1,
+  "v": 2,
   "devices": [
     ["1532:00C0", "razer", "Viper V3 Pro", "mouse", {"model": 0, "cable": 1}],
     ["1532:00C1", "razer", "Viper V3 Pro", "mouse", {"model": 0}],
@@ -46,7 +46,6 @@
     ["373B:1348", "atk-bit", "ATK A9 Plus", "mouse", {"model": 2, "rx": 1}],
     ["373B:134B", "atk-bit", "ATK A9 Plus", "mouse", {"model": 2, "rx": 1}],
     ["373B:1375", "atk-bit", "ATK A9 Plus", "mouse", {"model": 2, "rx": 1}],
-    ["046D:0ADF", "g435", "G435", "headset", {"model": 3}],
     ["0B05:197D", "asus", "ROG Gladius III", "mouse", {"model": 4, "cable": 1, "xy": 0}],
     ["0B05:1A70", "asus", "ROG Gladius III", "mouse", {"model": 4, "cable": 1, "xy": 1}],
     ["0B05:1B0A", "asus", "ROG Gladius III", "mouse", {"model": 4, "cable": 1, "xy": 1}],
@@ -55,8 +54,7 @@
     ["0B05:1B0C", "asus", "ROG Gladius III", "mouse", {"model": 4, "xy": 1}]
   ],
   "curves": {
-    "li": [[4186, 100], [4067, 90], [3989, 80], [3922, 70], [3859, 60], [3811, 50], [3778, 40], [3751, 30], [3717, 20], [3671, 10], [3500, 0]],
-    "g435": [[4200, 100], [4100, 90], [4000, 80], [3900, 65], [3800, 50], [3750, 40], [3700, 30], [3650, 20], [3600, 10], [3500, 5], [3300, 0]]
+    "li": [[4186, 100], [4067, 90], [3989, 80], [3922, 70], [3859, 60], [3811, 50], [3778, 40], [3751, 30], [3717, 20], [3671, 10], [3500, 0]]
   },
   "subs": {
     "rz": [
@@ -199,88 +197,8 @@
       {"set": {"p": {"b": 7}, "ch": 0, "bcmd": 15}},
       {"first": [[{"call": "bm-short"}, {"set": {"ch": {"if": [{"eq": [{"b": 7}, 1]}, 1, 0]}}}], []]},
       {"call": "atk-shown"}
-    ],
-
-    "gcmd": [
-      {"out": "00 $gc $gl 00 00 $x0 $x1 $x2 $x3 $x4 $x5 $x6", "ck": {"t": "crc16x", "from": 1, "to": 64, "at": 3}},
-      {"sleep": 10},
-      {"iget": 0},
-      {"first": [[{"need": {"eq": ["$gk", 0]}}], [{"need": {"eq": [{"b": 1}, 79]}}]]}
-    ],
-    "radio": [
-      {"set": {"tr": {"add": [{"sub": [{"or_else": ["$tr", 0]}, {"mul": [{"div": [{"or_else": ["$tr", 0]}, 127]}, 127]}]}, 1]}}},
-      {"set": {"gc": 128, "gl": "$rl", "gk": 1, "x0": 80, "x1": 65, "x3": "$tr"}},
-      {"call": "gcmd"}
-    ],
-    "frames": [
-      {"retry": 15, "do": [
-        {"read": 100},
-        {"set": {"i": 1, "hit": 0}},
-        {"while": {"all": [{"eq": ["$hit", 0]}, {"le": [{"add": ["$i", 9]}, {"b": 0}]}, {"at": ["$i", "50 49"]}]}, "do": [
-          {"set": {"ln": {"u16le": {"add": ["$i", 8]}}, "q": {"add": ["$i", 10]}}},
-          {"first": [
-            [{"need": {"eq": ["$want", 0]}}, {"need": {"ge": ["$ln", 2]}}, {"need": {"eq": [{"b": "$q"}, "$lid"]}},
-             {"set": {"hit": 1, "val": {"b": {"add": ["$q", 1]}}}}],
-            [{"need": {"eq": ["$want", 1]}}, {"need": {"ge": ["$ln", 5]}}, {"need": {"eq": [{"b": "$q"}, 6]}},
-             {"need": {"eq": [{"and": [{"b": {"add": ["$q", 1]}}, 127]}, "$tr"]}}, {"need": {"eq": [{"b": {"add": ["$q", 2]}}, 0]}},
-             {"set": {"hit": 1, "val": {"u16le": {"add": ["$q", 3]}}}}],
-            []
-          ]},
-          {"set": {"i": {"add": ["$i", {"add": [10, "$ln"]}]}}}
-        ]},
-        {"need": {"eq": ["$hit", 1]}}
-      ]}
-    ],
-    "link": [
-      {"set": {"rl": {"add": [6, "$lp"]}, "x2": 14, "x4": {"add": [1, "$lp"]}, "x5": "$lid", "x6": "$lv"}},
-      {"call": "radio"},
-      {"set": {"want": 0}},
-      {"call": "frames"}
-    ],
-    "remote": [
-      {"set": {"rl": 7, "x2": 14, "x4": 2, "x5": 225, "x6": "$on"}},
-      {"call": "radio"},
-      {"set": {"lid": 224, "lp": 0, "lv": 0}},
-      {"call": "link"},
-      {"need": {"eq": ["$val", "$on"]}}
-    ],
-    "g-bat": [
-      {"set": {"lid": 224, "lp": 0, "lv": 0}},
-      {"call": "link"},
-      {"set": {"rem": {"if": [{"eq": ["$val", 1]}, 1, 0]}}},
-      {"first": [[{"need": {"eq": ["$rem", 1]}}], [{"set": {"on": 1}}, {"call": "remote"}]]},
-      {"set": {"mvok": 0, "rl": 7, "x2": 6, "x4": 1, "x5": 0, "x6": 49}},
-      {"first": [[{"call": "radio"}, {"set": {"want": 1}}, {"call": "frames"}, {"set": {"mv": "$val", "mvok": 1}}], []]},
-      {"first": [[{"need": {"eq": ["$rem", 1]}}], [{"set": {"on": 0}}, {"first": [[{"call": "remote"}], []]}]]},
-      {"need": {"eq": ["$mvok", 1]}},
-      {"first": [
-        [{"need": {"any": [{"lt": ["$mv", 2500]}, {"gt": ["$mv", 4600]}]}}, {"emit": {"percent": null, "charging": {"eq": ["$chg", 1]}}}, {"stop": 1}],
-        []
-      ]},
-      {"first": [
-        [{"need": {"known": "$mvb"}}, {"need": {"ge": ["$mv", {"add": ["$mvb", 100]}]}}, {"need": {"eq": ["$chg", 0]}},
-         {"set": {"chg": 1, "plg": 1, "plgat": "$ms", "plgfrom": {"curve": ["g435", "$mvb"]}}}],
-        [{"need": {"known": "$mvb"}}, {"need": {"le": [{"add": ["$mv", 100]}, "$mvb"]}}, {"need": {"eq": ["$chg", 1]}},
-         {"set": {"chg": 0, "plg": 0, "unat": "$ms"}}],
-        []
-      ]},
-      {"first": [
-        [{"need": {"eq": ["$chg", 1]}}, {"set": {"clk": 0}}],
-        [{"need": {"known": "$unat"}}, {"need": {"lt": [{"sub": ["$ms", "$unat"]}, 600000]}}, {"set": {"clk": 1, "clat": "$ms", "clmv": "$mv"}}],
-        [{"need": {"eq": ["$clk", 1]}}, {"need": {"ge": [{"sub": ["$ms", "$clat"]}, 180000]}},
-         {"first": [[{"need": {"ge": ["$mv", {"add": ["$clmv", 30]}]}},
-                     {"set": {"chg": 1, "plg": 1, "plgat": "$ms", "plgfrom": {"curve": ["g435", {"max": [{"sub": ["$mv", 250]}, 0]}]}}}], []]},
-         {"set": {"clat": "$ms", "clmv": "$mv"}}],
-        [{"need": {"eq": ["$clk", 1]}}, {"need": {"lt": ["$mv", "$clmv"]}}, {"set": {"clat": "$ms", "clmv": "$mv"}}],
-        [{"need": {"eq": ["$clk", 0]}}, {"set": {"clk": 1, "clat": "$ms", "clmv": "$mv"}}],
-        []
-      ]},
-      {"set": {"mvb": "$mv", "mvat": "$ms"}},
-      {"set": {"s": {"if": [{"all": [{"eq": ["$chg", 1]}, {"eq": ["$plg", 1]}]},
-                            {"min": [{"add": ["$plgfrom", {"div": [{"mul": [{"sub": ["$ms", "$plgat"]}, 8]}, 600000]}]}, 100]},
-                            {"curve": ["g435", "$mv"]}]}}},
-      {"emit": {"percent": "$s", "charging": {"eq": ["$chg", 1]}}}
     ]
+
   },
   "protocols": {
     "razer": {
@@ -385,33 +303,6 @@
       ],
       "battery": [{"call": "bm-bat"}],
       "run": [{"call": "bm-bat"}]
-    },
-    "g435": {
-      "pick": [{"page": "FF00"}],
-      "grace": 1800,
-      "start": [
-        {"set": {"tr": 0, "chg": 0, "plg": 0, "clk": 0, "gc": 133, "gl": 1, "gk": 0, "x0": 1, "x1": 0, "x2": 0, "x3": 0, "x4": 0, "x5": 0, "x6": 0}},
-        {"call": "gcmd"}
-      ],
-      "dpi": [
-        {"first": [
-          [{"need": {"known": "$lkat"}}, {"need": {"lt": [{"sub": ["$ms", "$lkat"]}, 2000]}}, {"need": {"eq": ["$lkok", 1]}}, {"emit": {"dpi": 0}}],
-          [{"need": {"known": "$lkat"}}, {"need": {"lt": [{"sub": ["$ms", "$lkat"]}, 2000]}}, {"fail": 1}],
-          [{"set": {"lkat": "$ms", "lkok": 0, "lid": 230, "lp": 0, "lv": 0}},
-           {"call": "link"},
-           {"need": {"ne": [{"and": ["$val", 8]}, 0]}},
-           {"set": {"lkok": 1}},
-           {"emit": {"dpi": 0}}]
-        ]}
-      ],
-      "battery": [{"call": "g-bat"}],
-      "charging": [
-        {"first": [
-          [{"need": {"known": "$mvat"}}, {"need": {"lt": [{"sub": ["$ms", "$mvat"]}, 10000]}}, {"emit": {"charging": {"eq": ["$chg", 1]}}}],
-          [{"call": "g-bat"}]
-        ]}
-      ],
-      "run": [{"call": "g-bat"}]
     }
   },
   "tests": [
@@ -443,9 +334,6 @@
        "11 01 00 0A 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
        "11 01 05 1A 2A 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00"],
      "sent": ["11 01 00 0A 10 04 00"],
-     "expect": [{"percent": 42, "charging": true}]},
-    {"protocol": "g435", "program": "dpi", "out": 65, "vars": {"tr": 0},
-     "replies": ["00 4F", "00 0C 50 49 00 00 00 00 00 00 02 00 E6 08"],
-     "expect": [{"dpi": 0}]}
+     "expect": [{"percent": 42, "charging": true}]}
   ]
 }

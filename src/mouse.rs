@@ -7,7 +7,6 @@
 //   Logitech PRO X SUPERLIGHT 2   HID++ 2.0 reports on the receiver's vendor collection
 //   ATK A9 Plus                   ATK V HUB reports (two families: Compx, BitMouse)
 //   ASUS ROG Gladius III          Armoury Crate's 64-byte reports on interface 0
-//   Logitech G435 headset         its LIGHTSPEED dongle's own reports (battery only, no DPI)
 //
 // A thread of its own owns the handle. With no receiver or cable present it sleeps until Windows reports a
 // device change; while the mouse sleeps it asks once every 1.5 s; while it is awake it reads the DPI every
@@ -46,14 +45,19 @@ pub enum Model {
     ViperV3Pro,
     Superlight2,
     AtkA9Plus,
-    G435, // a headset: no DPI, only on/off and its battery
-    GladiusIII,
+    GladiusIII = 4, // 3 was the G435 headset, no longer supported: the device files keep their numbers
 }
 
 impl Model {
     /// From its number in the device files ("model" in devices/cards.json).
     fn from(n: u8) -> Option<Model> {
-        [Model::ViperV3Pro, Model::Superlight2, Model::AtkA9Plus, Model::G435, Model::GladiusIII].get(n as usize).copied()
+        match n {
+            0 => Some(Model::ViperV3Pro),
+            1 => Some(Model::Superlight2),
+            2 => Some(Model::AtkA9Plus),
+            4 => Some(Model::GladiusIII),
+            _ => None,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -61,13 +65,8 @@ impl Model {
             Model::ViperV3Pro => "Viper V3 Pro",
             Model::Superlight2 => "Superlight 2",
             Model::AtkA9Plus => "ATK A9 Plus",
-            Model::G435 => "G435",
             Model::GladiusIII => "ROG Gladius III",
         }
-    }
-
-    pub fn is_headset(self) -> bool {
-        self == Model::G435
     }
 
     /// Its picture's file name, in the repository's assets folder and in the local copy.
@@ -76,7 +75,6 @@ impl Model {
             Model::ViperV3Pro => "viper-side.png",
             Model::Superlight2 => "superlight2-side.png",
             Model::AtkA9Plus => "atk-a9-side.png",
-            Model::G435 => "g435-side.png",
             Model::GladiusIII => "gladius3-side.png",
         }
     }
@@ -340,8 +338,7 @@ fn watch(m: &mut Device) {
                 }
                 return;
             }
-            // the same device: another one may have come or gone (those still there keep what they said:
-            // the G435 tells its charger from a change since the last look)
+            // the same device: another one may have come or gone (those still there keep what they said)
             refresh_others(&mut others, m.model);
         }
     }
@@ -449,8 +446,8 @@ impl Device {
     fn present() -> Vec<Card> {
         let mut all = crate::battery::cards();
         let mut out = Vec::new();
-        // one per model, the G435 last; of a model, its cable before its receiver
-        for model in [0, 1, 2, 4, 3] {
+        // one per model; of a model, its cable before its receiver
+        for model in [0, 1, 2, 4] {
             let pick = all.iter().position(|c| c.model == model && c.cable).or_else(|| all.iter().position(|c| c.model == model));
             if let Some(i) = pick {
                 out.push(all.swap_remove(i));

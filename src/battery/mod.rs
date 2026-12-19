@@ -296,8 +296,13 @@ fn run() {
     }
 }
 
+/// Products no driver ever talks to: the Logitech G435's LIGHTSPEED dongle (support for it was removed; its
+/// connect and charge cards came too often).
+const NEVER: [(u16, u16); 1] = [(0x046d, 0x0adf)];
+
 /// Lists every HID collection once and lets each driver claim its own.
-fn find_sources(skip: Vec<(u16, u16)>) -> Vec<Box<dyn Source>> {
+fn find_sources(mut skip: Vec<(u16, u16)>) -> Vec<Box<dyn Source>> {
+    skip.extend_from_slice(&NEVER);
     let mut scan = Scan { cols: unsafe { crate::hid::hid_list("") }, claimed: skip, bt_containers: Vec::new() };
     let mut sources = Vec::new();
     for driver in DRIVERS {

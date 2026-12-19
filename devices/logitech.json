@@ -1,5 +1,6 @@
 {
-  "v": 1,
+  "v": 2,
+  "except": ["046D:0ADF"],
   "devices": [
     ["046D:C54F", "c54f", {"1": "Logitech wireless device"}, "mouse", {"c54f": 1}],
     ["046D:0A66", "hidpp", "", "headset", {"hs": 1}],

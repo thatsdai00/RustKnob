@@ -1333,13 +1333,7 @@ fn is_mouse(kind: Kind) -> bool {
 /// The battery warning's text: "charge your mouse" (red) or "battery low" (yellow).
 fn mouse_warning(s: &mut State, critical: bool) {
     let t = s.strings();
-    let headset = s.mouse.model.is_some_and(mouse::Model::is_headset);
-    let text = match (critical, headset) {
-        (true, false) => t.battery_critical,
-        (false, false) => t.battery_low,
-        (true, true) => t.headset_battery_critical,
-        (false, true) => t.headset_battery_low,
-    };
+    let text = if critical { t.battery_critical } else { t.battery_low };
     s.mouse.warn = text::raster(text, -66, 700);
     s.mouse.intro = 0.0;
 }
@@ -1555,10 +1549,9 @@ unsafe fn tray_refresh(hwnd: HWND) {
     let (mut icons, mut strip) = (Vec::new(), Vec::new());
     if s.cfg.mouse {
         for o in followed().into_iter().chain(mouse::others()) {
-            let kind = if o.model.is_headset() { Kind::Headset } else { Kind::Mouse };
             let id = o.model as u32;
             icons.push(tray::Battery { id, percent: o.battery, charging: o.charging, name: o.model.name().to_string() });
-            strip.push(crate::taskbar::Item { id, kind, bluetooth: false, percent: o.battery, charging: o.charging, full: false, dim: false });
+            strip.push(crate::taskbar::Item { id, kind: Kind::Mouse, bluetooth: false, percent: o.battery, charging: o.charging, full: false, dim: false });
         }
         for d in crate::battery::devices() {
             let id = battery_id(&d.key);

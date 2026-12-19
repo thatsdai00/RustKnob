@@ -131,7 +131,7 @@ pub unsafe fn probe(path: Vec<u16>) -> Option<HidInfo> {
     result
 }
 
-// ---- reports with timeouts (Logitech, ATK, ASUS, G435) -------------------------
+// ---- reports with timeouts -------------------------------------------------------
 
 /// A HID collection opened for output and input reports, every wait bounded (a mouse that is not there must
 /// not hang the thread). Razer needs none of this: it talks through feature reports.
