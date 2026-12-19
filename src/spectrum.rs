@@ -197,54 +197,47 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
     }
 }
 
-/// The visualizer's rhythm mode: the bars move only on the beat. A beat is a sudden rise of the bass band (a
-/// kick), measured against how much the bass has been rising in the last second and a half, so the threshold
-/// follows the song (loud or quiet, busy or sparse). On a beat every bar bounces together, then settles;
-/// between beats they rest, whatever the mids and highs do (vocals, hats, pads never move them). A few
-/// operations on the bass level already measured, once per new measurement: nothing more is listened to.
+/// The visualizer's rhythm mode: the bars show what is new in the sound, not how loud it is, and the bass leads.
+/// Each band is measured against its own recent average (a steady loud note sits still, a hit jumps); the
+/// higher a band, the bigger the jump it needs and the less of a bar it can raise on its own (a hat or a vocal
+/// stirs its bar a little), while a bass hit bounces every bar at once. Reacts on the measurement that brings
+/// the hit, with no waiting: a few operations a frame on the levels already there, nothing more is listened to.
 #[derive(Default)]
 pub struct Rhythm {
-    prev: f32,   // the bass level at the last measurement
-    mean: f32,   // the bass rises' average and spread lately
-    spread: f32, // (variance)
-    beat: f32,   // the bounce, its strength at the hit, falling
-    since: f32,  // seconds since the last beat
+    avg: [f32; BANDS], // each band's level over the last moment (0..1 as `levels`)
+    beat: f32,         // the bass hit's bounce, 1 at the hit, falling
+    since: f32,        // seconds since the last hit
     started: bool,
 }
 
-/// A rise must stand this far above the recent rises (in spreads), be at least MIN_RISE (about 2 dB on the 44 dB
-/// scale) and come at least MIN_GAP after the last beat (240 beats a minute at most).
-const SPREADS: f32 = 1.6;
-const MIN_RISE: f32 = 0.05;
-const MIN_GAP: f32 = 0.25;
-/// How the bars stand at the top of a bounce: highest in the middle.
-const SHAPE: [f32; BANDS] = [0.72, 0.92, 1.0, 0.92, 0.72];
+/// How far over its average each band must rise for its own full jump (0.2 of the 44 dB scale is about 9 dB):
+/// the higher bands need more.
+const RISE_FULL: [f32; BANDS] = [0.18, 0.24, 0.3, 0.34, 0.38];
+/// How much of a bar a band's own jump can raise: all of it for the bass, a little for the highs.
+const OWN: [f32; BANDS] = [1.0, 0.7, 0.5, 0.42, 0.36];
+/// A bass hit: this far over the bass average (about 4 dB), no sooner than 130 ms after the last one.
+const HIT_RISE: f32 = 0.09;
+const HIT_GAP: f32 = 0.13;
+/// How high a bass hit throws each bar.
+const WEIGHT: [f32; BANDS] = [1.0, 0.88, 0.76, 0.66, 0.58];
 
 impl Rhythm {
     /// Bar heights 0..1 for `heard` (as `levels`), `dt` seconds after the last call.
     pub fn step(&mut self, heard: [f32; BANDS], dt: f32) -> [f32; BANDS] {
-        let bass = heard[0];
         if !self.started {
-            (self.prev, self.started) = (bass, true);
+            (self.avg, self.started) = (heard, true);
         }
         self.since += dt;
-        // the levels change once per measurement (about every 24 ms): frames in between add nothing
-        if bass != self.prev {
-            let rise = (bass - self.prev).max(0.0);
-            self.prev = bass;
-            let threshold = self.mean + SPREADS * self.spread.sqrt();
-            if rise > threshold.max(MIN_RISE) && self.since > MIN_GAP {
-                // a clear hit bounces high, a borderline one a little less
-                self.beat = self.beat.max((0.6 + (rise - threshold) * 4.0).fclamp(0.6, 1.0));
-                self.since = 0.0;
-            }
-            let k = 1.0 - (-0.024f32 / 1.5).exp(); // about 1.5 s of measurements
-            let d = rise - self.mean;
-            self.mean += d * k;
-            self.spread += (d * d - self.spread) * k;
+        if heard[0] - self.avg[0] > HIT_RISE && self.since > HIT_GAP {
+            (self.beat, self.since) = (1.0, 0.0);
         }
-        self.beat *= (-dt / 0.18).exp();
-        std::array::from_fn(|i| self.beat * SHAPE[i])
+        self.beat *= (-dt / 0.15).exp();
+        let follow = 1.0 - (-dt / 0.4).exp();
+        std::array::from_fn(|i| {
+            let rise = ((heard[i] - self.avg[i]) / RISE_FULL[i]).fclamp(0.0, 1.0) * OWN[i];
+            self.avg[i] += (heard[i] - self.avg[i]) * follow;
+            rise.max(self.beat * WEIGHT[i])
+        })
     }
 }
 
@@ -252,48 +245,43 @@ impl Rhythm {
 mod tests {
     use super::{Rhythm, BANDS};
 
-    /// Feeds 6 s of measurements every 24 ms (frames at 100 Hz) and counts the bounces.
-    fn bounces(level: impl Fn(f32) -> [f32; BANDS]) -> usize {
+    /// A steady loud sound settles to still bars; a bass hit every half second bounces them each time, on the
+    /// very frame it arrives.
+    #[test]
+    fn kicks_bounce_at_once() {
         let mut r = Rhythm::default();
-        let (mut count, mut up, mut heard) = (0, false, level(0.0));
-        for f in 0..600 {
-            let t = f as f32 * 0.01;
-            if f % 24 == 0 || (f * 10) % 24 < 10 {
-                heard = level(t);
-            }
-            let top = r.step(heard, 0.01)[2];
-            if top > 0.5 && !up {
-                count += 1;
-            }
-            up = top > 0.5;
+        let dt = 0.016;
+        let mut last = [0.0; BANDS];
+        for _ in 0..200 {
+            last = r.step([0.9; BANDS], dt);
         }
-        count
+        assert!(last.iter().all(|&b| b < 0.05), "steady sound: {last:?}");
+        let mut hits = 0;
+        for f in 0..300 {
+            let t = f as f32 * dt;
+            let kick = (t % 0.5) < 0.05;
+            let bars = r.step([if kick { 1.0 } else { 0.8 }, 0.6, 0.5, 0.4, 0.3], dt);
+            if kick && (t % 0.5) < dt {
+                hits += usize::from(bars[0] > 0.9 && bars[4] > 0.5);
+            }
+        }
+        assert!(hits >= 8, "{hits} bounces for 9 kicks");
     }
 
-    /// A kick every half second: a bounce on each (12 in 6 s, the first ones while the measure settles).
+    /// Hats and vocals over a steady bass stir the high bars only a little, never a full bounce.
     #[test]
-    fn kicks_bounce() {
-        let n = bounces(|t| {
-            let kick = (t % 0.5) < 0.06;
-            [if kick { 0.85 } else { 0.55 }, 0.6, 0.6, 0.5, 0.4]
-        });
-        assert!((10..=12).contains(&n), "{n} bounces for 12 kicks");
-    }
-
-    /// Loud mids and highs that change all the time (vocals, hats) over a steady bass: still bars.
-    #[test]
-    fn busy_highs_stay_still() {
-        let n = bounces(|t| {
-            let w = |f: f32| 0.5 + 0.4 * (t * f).sin().abs();
-            [0.6, w(17.0), w(29.0), w(41.0), if (t % 0.125) < 0.02 { 0.95 } else { 0.3 }]
-        });
-        assert_eq!(n, 0);
-    }
-
-    /// A bass line that wanders up and down: no bounce for every note.
-    #[test]
-    fn walking_bass_is_not_a_beat() {
-        let n = bounces(|t| [0.55 + 0.05 * (t * 6.0).sin(), 0.6, 0.6, 0.5, 0.4]);
-        assert_eq!(n, 0);
+    fn highs_only_stir() {
+        let mut r = Rhythm::default();
+        let mut most = [0.0f32; BANDS];
+        for f in 0..400 {
+            let t = f as f32 * 0.016;
+            let w = |k: f32| 0.5 + 0.4 * (t * k).sin().abs();
+            let bars = r.step([0.6, w(17.0), w(29.0), w(41.0), if (t % 0.125) < 0.02 { 0.95 } else { 0.3 }], 0.016);
+            for (m, b) in most.iter_mut().zip(bars) {
+                *m = m.max(b);
+            }
+        }
+        assert!(most[0] < 0.05, "bass bar moved: {most:?}");
+        assert!(most[1..].iter().zip(&super::OWN[1..]).all(|(m, own)| m <= own), "{most:?}");
     }
 }
