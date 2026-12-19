@@ -16,6 +16,8 @@ use crate::gfx::FClamp;
 pub const BANDS: usize = 5;
 const WINDOW: usize = 2048; // samples looked at: about 43 ms
 const POLL_MS: u64 = 24;
+/// The capture's buffer (100 ns units): half a second, so a late wake-up loses nothing.
+const BUFFER_100NS: i64 = 5_000_000;
 /// Frequencies (Hz) checked inside each band.
 const BINS: [[f32; 2]; BANDS] = [[55.0, 95.0], [180.0, 320.0], [650.0, 1100.0], [2000.0, 3600.0], [6000.0, 10500.0]];
 /// Higher bands carry less energy in music: lift them a little so all five bars move.
@@ -63,6 +65,13 @@ fn publish(values: [f32; BANDS]) {
 fn run() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // while only the pinned capsule shows, the process runs at idle priority with EcoQoS (main.rs): a game
+        // that fills every core would starve this thread, the capture's buffer would run over and the bars
+        // would freeze. It wakes every 24 ms for about a tenth of a millisecond: at the top, and at full speed.
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let full_speed = THREAD_POWER_THROTTLING_STATE { Version: THREAD_POWER_THROTTLING_CURRENT_VERSION, ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+        let _ = SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &full_speed as *const _ as *const _, std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
     }
     loop {
         {
@@ -130,7 +139,7 @@ unsafe fn capture() -> Result<()> {
         return Err(windows::Win32::Foundation::E_FAIL.into()); // a format this cannot read
     }
     let started = client
-        .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, mix, None)
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, BUFFER_100NS, 0, mix, None)
         .and_then(|_| client.GetService::<IAudioCaptureClient>());
     CoTaskMemFree(Some(mix as *const _));
     let capture = started?;
@@ -245,7 +254,7 @@ unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format)> {
     hr.ok()?;
     let client: IAudioClient = got.ok_or(windows::core::Error::from(E_FAIL))?.cast()?;
     let wave = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: 44100, nAvgBytesPerSec: 44100 * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 1_000_000, 0, &wave, None)?;
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, BUFFER_100NS, 0, &wave, None)?;
     Ok((client, Format { channels: 2, float: false, bytes: 2, rate: 44100.0 }))
 }
 
@@ -443,6 +452,21 @@ mod app_lookup {
                 }
             }
             println!("{app}: pid {pid}, loudest {loudest:.4}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_path {
+    /// The visualizer's own path with `RK_APP` as the media's app: `cargo test --release whole_path -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn levels_come() {
+        crate::media::set_source(&std::env::var("RK_APP").unwrap());
+        super::start();
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            println!("{:?}", super::levels());
         }
     }
 }

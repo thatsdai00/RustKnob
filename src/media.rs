@@ -84,7 +84,7 @@ pub fn source_app() -> String {
     SOURCE.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-fn set_source(app: &str) {
+pub(crate) fn set_source(app: &str) {
     if let Ok(mut s) = SOURCE.lock() {
         if *s != app {
             *s = app.to_string();
