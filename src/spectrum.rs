@@ -118,7 +118,7 @@ unsafe fn capture() -> Result<()> {
     if let Some((client, format)) = app_pid(&app).and_then(|pid| app_client(pid).ok()) {
         let capture = client.GetService::<IAudioCaptureClient>()?;
         client.Start()?;
-        let result = listen(&capture, &format, device_now, &app);
+        let result = listen(&capture, &format, device_now, &app, true);
         let _ = client.Stop();
         return result;
     }
@@ -144,7 +144,7 @@ unsafe fn capture() -> Result<()> {
     CoTaskMemFree(Some(mix as *const _));
     let capture = started?;
     client.Start()?;
-    let result = listen(&capture, &format, device_now, &app);
+    let result = listen(&capture, &format, device_now, &app, false);
     let _ = client.Stop();
     result
 }
@@ -186,25 +186,25 @@ unsafe fn app_pid(app: &str) -> Option<u32> {
         more = Process32NextW(snap, &mut e).is_ok();
     }
     let _ = CloseHandle(snap);
-    let sounding = sounding_pids();
+    let sessions = audio_sessions();
+    let has = |pid: u32, active: bool| sessions.iter().any(|&(p, a)| p == pid && (a || !active));
     found
         .iter()
-        .find(|(pid, _)| sounding.contains(pid))
+        .find(|f| has(f.0, true)) // sound going out now
+        .or_else(|| found.iter().find(|f| has(f.0, false))) // between two songs: the process that plays at all
         .or_else(|| found.iter().find(|(_, parent)| !found.iter().any(|(p, _)| p == parent)))
         .map(|f| f.0)
 }
 
-/// The processes with a playing audio session on the default output.
-unsafe fn sounding_pids() -> Vec<u32> {
+/// The processes with an audio session on the default output, and whether it is playing now.
+unsafe fn audio_sessions() -> Vec<(u32, bool)> {
     let mut out = Vec::new();
     let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
     let Ok(sessions) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)).and_then(|m| m.GetSessionEnumerator()) else { return out };
     for i in 0..sessions.GetCount().unwrap_or(0) {
         if let Ok(control) = sessions.GetSession(i).and_then(|c| windows::core::Interface::cast::<IAudioSessionControl2>(&c)) {
-            if control.GetState() == Ok(AudioSessionStateActive) {
-                if let Ok(pid) = control.GetProcessId() {
-                    out.push(pid);
-                }
+            if let Ok(pid) = control.GetProcessId() {
+                out.push((pid, control.GetState() == Ok(AudioSessionStateActive)));
             }
         }
     }
@@ -259,8 +259,10 @@ unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format)> {
 }
 
 /// Reads the capture until the visualizer is no longer wanted (or the default device, or the media's app,
-/// changes).
-unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32, app: &str) -> Result<()> {
+/// changes). `one_app`: it hears one process; when that stays silent while the media plays, it was the wrong
+/// one (a song changing as it was chosen), and it ends so the right one is chosen again.
+unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32, app: &str, one_app: bool) -> Result<()> {
+    let mut heard_at = std::time::Instant::now();
     let window: Vec<f32> = (0..WINDOW).map(|i| 0.5 - 0.5 * (TAU * i as f32 / WINDOW as f32).cos()).collect(); // Hann
     let coefficients: [[f32; 2]; BANDS] = std::array::from_fn(|b| std::array::from_fn(|k| 2.0 * (TAU * BINS[b][k] / format.rate).cos()));
     let mut ring = vec![0.0f32; WINDOW];
@@ -270,6 +272,12 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
     loop {
         if !wanted() || crate::device::RENDER_CHANGES.load(Relaxed) != device_now || crate::media::source_app() != app {
             return Ok(());
+        }
+        if one_app && heard_at.elapsed() > Duration::from_secs(3) {
+            if crate::media::playing() {
+                return Ok(());
+            }
+            heard_at = std::time::Instant::now(); // paused: silence is right
         }
         std::thread::sleep(Duration::from_millis(POLL_MS));
         let mut fresh = false;
@@ -289,6 +297,9 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
                     }
                 }
                 ring[at] = sum / format.channels as f32;
+                if ring[at] != 0.0 {
+                    heard_at = std::time::Instant::now();
+                }
                 at = (at + 1) % WINDOW;
             }
             fresh |= got > 0;
