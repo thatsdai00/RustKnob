@@ -125,6 +125,27 @@ struct Listener {
     lyric_key: String, // the song the lyrics were last asked for
 }
 
+/// The session to follow. Windows' "current" one is whichever started last: a muted video on a web page takes
+/// it while the music goes on. So the one followed so far (`followed`, its app) stays while it plays; else
+/// Windows' current one if it plays, else any that plays; with nothing playing, the followed one (paused) if it
+/// is still there, else Windows' current one.
+fn pick(mgr: &GlobalSystemMediaTransportControlsSessionManager, followed: &str) -> windows::core::Result<GlobalSystemMediaTransportControlsSession> {
+    let current = mgr.GetCurrentSession().ok();
+    let plays = |s: &GlobalSystemMediaTransportControlsSession| {
+        s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+    };
+    let all: Vec<_> = mgr.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+    let mine = |s: &&GlobalSystemMediaTransportControlsSession| !followed.is_empty() && s.SourceAppUserModelId().is_ok_and(|a| a == followed);
+    all.iter()
+        .find(|s| mine(s) && plays(s))
+        .or(current.as_ref().filter(|s| plays(s)))
+        .or(all.iter().find(|s| plays(s)))
+        .or(all.iter().find(mine))
+        .or(current.as_ref())
+        .cloned()
+        .ok_or_else(|| E_FAIL.into())
+}
+
 fn run(hwnd: isize, song_msg: u32, pin_msg: u32) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -136,6 +157,10 @@ fn run(hwnd: isize, song_msg: u32, pin_msg: u32) -> windows::core::Result<()> {
     mgr.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
         SESSION_CHANGED.store(true, Ordering::Relaxed);
         wake();
+        Ok(())
+    }))?;
+    mgr.SessionsChanged(&TypedEventHandler::new(|_, _| {
+        wake(); // one closed (the followed one, maybe) or opened
         Ok(())
     }))?;
     let mut l = Listener { mgr, hwnd, song_msg, pin_msg, has_art: false, last_key: String::new(), first: true, app: String::new(), sub: None, lyric_key: String::new() };
@@ -154,7 +179,7 @@ fn run(hwnd: isize, song_msg: u32, pin_msg: u32) -> windows::core::Result<()> {
 
 impl Listener {
     fn update(&mut self) -> windows::core::Result<()> {
-        let Ok(ses) = self.mgr.GetCurrentSession() else {
+        let Ok(ses) = pick(&self.mgr, &self.app) else {
             self.unsubscribe();
             set_song(None);
             self.last_key.clear();
@@ -358,7 +383,7 @@ pub fn command(cmd: u32, hwnd: isize, msg: u32) {
         }
         let _ = (|| -> windows::core::Result<()> {
             let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-            let ses = mgr.GetCurrentSession()?;
+            let ses = pick(&mgr, &source_app())?; // the one the capsule shows
             match cmd {
                 1 => {
                     ses.TrySkipPreviousAsync()?.get()?;
