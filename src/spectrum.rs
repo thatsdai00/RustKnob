@@ -140,9 +140,10 @@ unsafe fn capture() -> Result<()> {
     result
 }
 
-/// The process of the app whose AppUserModelId is `app`: "Spotify.exe" (or "Chrome") names its exe, a packaged
-/// app ("AppleInc.AppleMusicWin_...!App") is asked for its id. Of several (a browser has many), the one the
-/// others descend from.
+/// The process that plays the sound of the app whose AppUserModelId is `app`: "Spotify.exe" (or "Chrome") names
+/// its exe; a packaged app ("AppleInc.AppleMusicWin_...!App") counts every process of its package (Apple Music
+/// plays from a helper of its own, not from its window's process). Of several, the one with sound going out
+/// now, else the one the others descend from.
 unsafe fn app_pid(app: &str) -> Option<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -150,25 +151,25 @@ unsafe fn app_pid(app: &str) -> Option<u32> {
     if app.is_empty() {
         return None;
     }
-    let want = app.to_ascii_lowercase();
-    let exe = if want.ends_with(".exe") { want.clone() } else { format!("{want}.exe") };
+    let family = app.split_once('!').map(|(f, _)| f);
+    let exe = if app.to_ascii_lowercase().ends_with(".exe") { app.to_string() } else { format!("{app}.exe") };
     let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
     let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let mut found: Vec<(u32, u32)> = Vec::new(); // (pid, parent)
     let mut more = Process32FirstW(snap, &mut e).is_ok();
     while more {
-        let matches = if want.contains('!') {
-            // a packaged app: its processes carry its id
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID).is_ok_and(|h| {
-                let mut buf = [0u16; 256];
+        let matches = match family {
+            Some(family) => OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID).is_ok_and(|h| {
+                let mut buf = [0u16; 128];
                 let mut len = buf.len() as u32;
-                let ok = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(h, &mut len, windows::core::PWSTR(buf.as_mut_ptr())).is_ok();
+                let ok = windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName(h, &mut len, windows::core::PWSTR(buf.as_mut_ptr())).is_ok();
                 let _ = CloseHandle(h);
-                ok && String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]).eq_ignore_ascii_case(app)
-            })
-        } else {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(&exe)
+                ok && String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]).eq_ignore_ascii_case(family)
+            }),
+            None => {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(&exe)
+            }
         };
         if matches {
             found.push((e.th32ProcessID, e.th32ParentProcessID));
@@ -176,7 +177,29 @@ unsafe fn app_pid(app: &str) -> Option<u32> {
         more = Process32NextW(snap, &mut e).is_ok();
     }
     let _ = CloseHandle(snap);
-    found.iter().find(|(_, parent)| !found.iter().any(|(p, _)| p == parent)).or(found.first()).map(|f| f.0)
+    let sounding = sounding_pids();
+    found
+        .iter()
+        .find(|(pid, _)| sounding.contains(pid))
+        .or_else(|| found.iter().find(|(_, parent)| !found.iter().any(|(p, _)| p == parent)))
+        .map(|f| f.0)
+}
+
+/// The processes with a playing audio session on the default output.
+unsafe fn sounding_pids() -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+    let Ok(sessions) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)).and_then(|m| m.GetSessionEnumerator()) else { return out };
+    for i in 0..sessions.GetCount().unwrap_or(0) {
+        if let Ok(control) = sessions.GetSession(i).and_then(|c| windows::core::Interface::cast::<IAudioSessionControl2>(&c)) {
+            if control.GetState() == Ok(AudioSessionStateActive) {
+                if let Ok(pid) = control.GetProcessId() {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Says the activation finished: ActivateAudioInterfaceAsync calls back on a thread of its own.
@@ -390,6 +413,36 @@ mod app_capture {
                 let _ = client.Stop();
                 println!("{var} {pid}: {frames} frames, loudest {loudest:.4}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod app_lookup {
+    /// The process of `RK_APP` (an AppUserModelId) is found and heard: `cargo test --release app_lookup -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn find_and_hear() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let app = std::env::var("RK_APP").unwrap();
+            let pid = super::app_pid(&app).expect("process of the app");
+            let (client, format) = super::app_client(pid).expect("capture");
+            let capture = client.GetService::<super::IAudioCaptureClient>().unwrap();
+            client.Start().unwrap();
+            let mut loudest = 0f32;
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                while capture.GetNextPacketSize().unwrap() > 0 {
+                    let (mut data, mut got, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                    capture.GetBuffer(&mut data, &mut got, &mut flags, None, None).unwrap();
+                    for i in 0..got as usize * 2 {
+                        loudest = loudest.max(format.sample(data, i).abs());
+                    }
+                    capture.ReleaseBuffer(got).unwrap();
+                }
+            }
+            println!("{app}: pid {pid}, loudest {loudest:.4}");
         }
     }
 }
