@@ -1628,6 +1628,9 @@ unsafe fn pin_poll(hwnd: HWND) {
         s.pin_suspended = busy;
         pin_refresh(hwnd);
     }
+    if s.pin_wanted() {
+        spectrum::watch(); // a visualizer capture stuck in a Windows audio call is replaced
+    }
     // the pinned capsule stays up for hours: an always-on-top window opened since then must not keep it covered
     if s.visible {
         let (left, top, right, bottom) = s.area();

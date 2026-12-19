@@ -2,11 +2,16 @@
 // (bass up to treble). A WASAPI loopback capture feeds a short window of samples to a few Goertzel filters per
 // band (a handful of multiplications per sample: no FFT, no allocation). The thread exists only while the
 // pinned capsule needs it: it sleeps on a condition variable otherwise and the capture is closed.
+//
+// A Windows audio call can hang and never return (a session list or a device opened while the media's app
+// changes, the audio service at startup). So the capture stamps a heartbeat on every read, and `watch` (from
+// the pinned capsule's poll) leaves a thread that has gone quiet behind and starts a new one: whichever call
+// hung, the bars come back within seconds. A thread left behind ends as soon as its call returns.
 
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, Once};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Media::Audio::*;
@@ -25,7 +30,29 @@ const TILT_DB: [f32; BANDS] = [0.0, 3.0, 7.0, 11.0, 15.0];
 
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS]; // f32 bits, 0..1
 static GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-static SPAWN: Once = Once::new();
+static GENERATION: AtomicU32 = AtomicU32::new(0); // the capture thread that counts; 0: none yet
+static ALIVE_MS: AtomicU64 = AtomicU64::new(0); // the capture's last sign of life (ms, see `now_ms`)
+const STUCK_MS: u64 = 5000; // this long without one while the visualizer is wanted: it hung
+
+thread_local! {
+    static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; // this thread's generation
+}
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn spawn() {
+    let generation = GENERATION.fetch_add(1, Relaxed) + 1;
+    ALIVE_MS.store(now_ms(), Relaxed);
+    std::thread::Builder::new().name("spectrum".into()).spawn(move || run(generation)).ok();
+}
+
+/// Is this thread still the capture (not one left behind)?
+fn current() -> bool {
+    MINE.with(|m| m.get()) == GENERATION.load(Relaxed)
+}
 
 /// Band levels 0..1 as of the last look at the sound.
 pub fn levels() -> [f32; BANDS] {
@@ -34,15 +61,26 @@ pub fn levels() -> [f32; BANDS] {
 
 /// Starts listening (idempotent).
 pub fn start() {
-    SPAWN.call_once(|| {
-        std::thread::Builder::new().name("spectrum".into()).spawn(run).ok();
-    });
+    if GENERATION.load(Relaxed) == 0 {
+        spawn();
+    }
     if let Ok(mut on) = GATE.0.lock() {
         if !*on {
             *on = true;
-            GATE.1.notify_one();
+            ALIVE_MS.store(now_ms(), Relaxed); // the capture gets its time to open
+            GATE.1.notify_all();
         }
     }
+}
+
+/// Called every few seconds while the pinned capsule shows playing music: a capture that has given no sign of
+/// life for STUCK_MS is stuck in a call; a new thread takes over.
+pub fn watch() {
+    if !wanted() || GENERATION.load(Relaxed) == 0 || now_ms().saturating_sub(ALIVE_MS.load(Relaxed)) < STUCK_MS {
+        return;
+    }
+    crate::log_start("visualizer: the capture hung, a new one took over");
+    spawn();
 }
 
 /// Stops listening and lets go of the audio device.
@@ -56,13 +94,19 @@ fn wanted() -> bool {
     GATE.0.lock().map(|g| *g).unwrap_or(false)
 }
 
+/// Wanted, and this thread is still the capture.
+fn go_on() -> bool {
+    current() && wanted()
+}
+
 fn publish(values: [f32; BANDS]) {
     for (slot, v) in LEVELS.iter().zip(values) {
         slot.store(v.to_bits(), Relaxed);
     }
 }
 
-fn run() {
+fn run(generation: u32) {
+    MINE.with(|m| m.set(generation));
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         // while only the pinned capsule shows, the process runs at idle priority with EcoQoS (main.rs): a game
@@ -74,16 +118,21 @@ fn run() {
         let _ = SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &full_speed as *const _ as *const _, std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32);
     }
     loop {
+        if !current() {
+            return; // left behind: a newer thread captures
+        }
         {
             let Ok(on) = GATE.0.lock() else { return };
             if !*on {
                 publish([0.0; BANDS]);
-                if GATE.1.wait_while(on, |on| !*on).is_err() {
+                if GATE.1.wait_while(on, |on| !*on && current()).is_err() {
                     return;
                 }
+                continue;
             }
         }
-        if unsafe { capture() }.is_err() {
+        if unsafe { capture() }.is_err() && current() {
+            ALIVE_MS.store(now_ms(), Relaxed); // failing is not hanging: it tries again
             std::thread::sleep(Duration::from_millis(600)); // no device right now (or it changed): try again
         }
     }
@@ -270,9 +319,10 @@ unsafe fn listen(capture: &IAudioCaptureClient, format: &Format, device_now: u32
     let mut at = 0usize;
     let mut shown = [0.0f32; BANDS];
     loop {
-        if !wanted() || crate::device::RENDER_CHANGES.load(Relaxed) != device_now || crate::media::source_app() != app {
+        if !go_on() || crate::device::RENDER_CHANGES.load(Relaxed) != device_now || crate::media::source_app() != app {
             return Ok(());
         }
+        ALIVE_MS.store(now_ms(), Relaxed);
         if one_app && heard_at.elapsed() > Duration::from_secs(3) {
             if crate::media::playing() {
                 return Ok(());
