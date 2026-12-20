@@ -328,6 +328,11 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     if code == HC_ACTION as i32 {
         let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // Ctrl held over the screenshot overlay shows the windows' parts (the overlay never has the focus, so
+        // it hears of the key from here); the key itself goes on
+        if matches!(kb.vkCode, 0x11 | 0xA2 | 0xA3) && crate::snip::ACTIVE.load(Relaxed) {
+            crate::snip::ctrl(pressed);
+        }
         // keys other programs send count too (a macro keyboard's software, AutoHotkey, a remote desktop): only
         // our own are left alone
         if pressed && kb.dwExtraInfo != OURS {

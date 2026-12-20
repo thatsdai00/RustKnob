@@ -4,6 +4,13 @@
 // faint blue scan spreads over the window from it; clicking it takes that window alone, drawn by itself (what
 // lies over it stays out).
 //
+// The parts of the windows (a list, a picture, a document, a panel) are found through UI Automation on a thread
+// of its own, at a low priority, as the overlay opens, within a time and node budget (an app that does not answer
+// is given up on), a window at a time, the front one first. They show only while Ctrl is held: a faint wave runs
+// out from the pointer and leaves a faint glow on their edges. Hovering one
+// lifts its dimming in a soft reveal from the pointer (no blue: it is offered, not pushed) and a pill says a click takes it; dragging from it still
+// draws a rectangle.
+//
 // Made to be cheap: one grab of the screen, and then only the rectangles that changed are
 // redrawn (the dimmed rows computed from the grab, anti-aliased shapes and text on top) and blitted, a
 // strip of rows at a time through one small buffer. The window
@@ -11,7 +18,8 @@
 // capsule: pure black pills, the same top margin, springy entrances.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering::*};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -30,6 +38,7 @@ use crate::text::{raster, TextBmp, TEXT_R};
 
 /// The overlay is up (the keyboard hook then turns Esc into a cancel).
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+static OVERLAY: AtomicIsize = AtomicIsize::new(0); // its window, for the keyboard hook's thread
 
 const CLASS: PCWSTR = w!("RustKnobSnip");
 const T_FADE: usize = 1; // window opacity in / out
@@ -52,6 +61,21 @@ const SCAN_BASE: f32 = 0.045; // the blue left over the window: a faint veil
 const SCAN_WAKE: f32 = 0.07; // a little more of it just behind the front
 const SCAN_FRONT: f32 = 0.10; // the front itself, a thin line
 const GLYPHS: &str = "0123456789 ×"; // all the size label needs
+const WM_SNIP_PARTS: u32 = WM_APP + 61; // more of the windows' parts were found (wparam: the search's generation)
+const WM_SNIP_CTRL: u32 = WM_APP + 62; // Ctrl went down (wparam 1) or up (0)
+const PART_WINDOWS: usize = 6; // the front windows whose parts are looked for
+const PART_DEPTH: usize = 7; // levels down each window's tree (a level as big as the window does not count)
+const PART_LEVELS: usize = 24; // levels in all: Chromium apps nest ten window-sized panes before their parts
+const PART_NODES: usize = 450; // elements looked at in one window
+const PART_MAX: usize = 40; // parts kept in all
+const PART_TIME: Duration = Duration::from_millis(700); // the whole search
+const PART_MIN: f32 = 72.0; // a part's shorter side at least (logical px; its height two thirds of it)
+const GLOW_S: f32 = 0.7; // the wave that brings the parts' glow, across the screen
+const SOFT_FRONT: f32 = 0.05; // a hovered part: the reveal's front, white
+const SOFT_LINE: f32 = 0.16; // and its edge once revealed
+const GLOW_LINE: f32 = 0.06; // the glow at rest: a faint edge
+const GLOW_IN: f32 = 0.025; // and a fainter haze just inside it
+const GLOW_FRONT: f32 = 0.16; // the wave's front where it crosses an edge
 
 type Rect = (i32, i32, i32, i32); // x0, y0, x1, y1 (end exclusive)
 
@@ -66,6 +90,12 @@ struct Win {
     open: f32,                   // the badge: 0 = a circle, 1 = the full pill
 }
 
+/// A part of a window (UI Automation element) that a click takes; `win` indexes the windows.
+struct Part {
+    win: usize,
+    rect: Rect,
+}
+
 /// The blue spreading over a window from a point (its badge, or its top right corner), or drawing back to it.
 #[derive(Clone, Copy)]
 struct Scan {
@@ -75,6 +105,7 @@ struct Scan {
     t: f32,     // 0..1 along the spread
     out: bool,  // drawing back
     drawn: f32, // the radius last drawn
+    soft: bool, // a part: the dimming lifts, no blue (a part is offered, not pushed)
 }
 
 impl Scan {
@@ -167,6 +198,15 @@ struct Snip {
     glyphs_badge: [Option<TextBmp>; 2], // the badge's window and camera, from Windows' icon font
     bscale: f32,         // device px per logical unit for the badges: the DPI, grown on a tall screen
     snap: Option<Rect>,  // the window the selection takes instead of itself
+    next_origin: Option<(f32, f32)>, // where the next scan starts, when not at a badge
+    parts: Vec<Part>,    // the windows' parts, once found
+    part: Option<usize>, // the part under the pointer
+    part_p: f32,         // its pill: 0 = gone, 1 = in place
+    part_text: Option<TextBmp>,
+    parts_gen: u32,      // the search this overlay waits for
+    parts_on: bool,      // Ctrl is held: the parts glow and can be hovered
+    glow_t: f32,         // seconds since the parts came (their wave)
+    glow_origin: (f32, f32),
     scan: Option<Scan>,  // the blue over it
     scan_out: Option<Scan>, // the blue leaving the window snapped before
     clock: f32,          // seconds the overlay has been up: the badges' loop
@@ -215,16 +255,16 @@ fn ease_out(t: f32) -> f32 {
 // ---- start / finish --------------------------------------------------------
 
 /// Grabs the screen and puts the selection overlay on top of it.
-pub unsafe fn start(main: HWND, hint: &str, window_text: &'static str) {
+pub unsafe fn start(main: HWND, hint: &str, window_text: &'static str, part_text: &str) {
     if ACTIVE.swap(true, SeqCst) {
         return;
     }
-    if !open(main.0 as isize, hint, window_text) {
+    if !open(main.0 as isize, hint, window_text, part_text) {
         ACTIVE.store(false, SeqCst);
     }
 }
 
-unsafe fn open(main: isize, hint: &str, window_text: &'static str) -> bool {
+unsafe fn open(main: isize, hint: &str, window_text: &'static str, part_text: &str) -> bool {
     let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
     let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
     if w <= 0 || h <= 0 {
@@ -300,6 +340,15 @@ unsafe fn open(main: isize, hint: &str, window_text: &'static str) -> bool {
         glyphs_badge: badge_glyphs(icon_n),
         bscale,
         snap: None,
+        next_origin: None,
+        parts: Vec::new(),
+        part: None,
+        part_p: 0.0,
+        part_text: raster(part_text, -50, 600),
+        parts_gen: 0,
+        parts_on: false,
+        glow_t: GLOW_S + 1.0,
+        glow_origin: (0.0, 0.0),
         scan: None,
         scan_out: None,
         clock: 0.0,
@@ -323,6 +372,7 @@ unsafe fn open(main: isize, hint: &str, window_text: &'static str) -> bool {
         pending: Vec::new(),
     });
     STATE.store(Box::into_raw(state), SeqCst);
+    OVERLAY.store(hwnd.0 as isize, SeqCst);
     let s = snip().unwrap();
 
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
@@ -330,7 +380,17 @@ unsafe fn open(main: isize, hint: &str, window_text: &'static str) -> bool {
     s.draw((0, 0, w, h)); // fully transparent for now: the fade-in starts after this
     SetTimer(hwnd, T_FADE, 12, None);
     s.kick();
+    let wins = s.windows.iter().take(PART_WINDOWS).map(|w| (w.hwnd, w.rect)).collect();
+    s.parts_gen = find_parts(hwnd, wins, (vx, vy), scale);
     true
+}
+
+/// From the keyboard hook: Ctrl down or up while the overlay is up.
+pub fn ctrl(down: bool) {
+    let to = OVERLAY.load(SeqCst);
+    if to != 0 {
+        let _ = unsafe { PostMessageW(HWND(to as _), WM_SNIP_CTRL, WPARAM(down as usize), LPARAM(0)) };
+    }
 }
 
 /// The overlay's window while it is up.
@@ -351,8 +411,10 @@ unsafe fn close() {
         return;
     }
     let s = Box::from_raw(p);
+    OVERLAY.store(0, SeqCst);
     let (main, taken) = (s.main, s.taken);
     let _ = KillTimer(s.hwnd, T_FADE);
+    PARTS_GEN.fetch_add(1, AcqRel); // a search still running is not waited for
     beat_stop();
     let _ = DestroyWindow(s.hwnd);
     SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default()); // not the crosshair
@@ -380,6 +442,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.hover = None;
             s.take_window(r); // the badge: the whole window
         }
+        // on a part too: a click takes it (at the button's release), a drag draws a rectangle as anywhere
         WM_LBUTTONDOWN if !s.leaving && s.fly.is_none() => {
             SetCapture(hwnd);
             s.anchor = (x.clamp(0, s.w - 1), y.clamp(0, s.h - 1));
@@ -399,7 +462,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_RBUTTONDOWN => s.leave(),
         WM_KEYDOWN if wp.0 == VK_ESC => s.leave(),
         WM_SETCURSOR => {
-            SetCursor(LoadCursorW(None, if s.hover.is_some() { IDC_HAND } else { IDC_CROSS }).unwrap_or_default());
+            SetCursor(LoadCursorW(None, if s.hover.is_some() || s.part.is_some() { IDC_HAND } else { IDC_CROSS }).unwrap_or_default());
             return LRESULT(1);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -420,6 +483,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(hwnd, T_FADE);
             }
         }
+        WM_SNIP_PARTS => s.parts_came(wp.0 as u32),
+        WM_SNIP_CTRL => s.set_parts_on(wp.0 != 0),
         WM_SNIP_FRAME => {
             BEAT_PENDING.store(false, Release);
             // a frame message would come before the mouse every time (posted messages go first): with input
@@ -463,7 +528,15 @@ impl Snip {
         let (x, y) = (x.clamp(0, self.w - 1), y.clamp(0, self.h - 1));
         let sel = (self.anchor.0.min(x), self.anchor.1.min(y), self.anchor.0.max(x) + 1, self.anchor.1.max(y) + 1);
         if self.sel != Some(sel) {
+            if self.sel.is_none() && self.part.is_some() {
+                if (x - self.anchor.0).abs() < MIN_SIDE && (y - self.anchor.1).abs() < MIN_SIDE {
+                    return; // still a click on the part
+                }
+                self.set_part(None); // a drag after all: the part lets go
+                self.set_snap(None);
+            }
             if self.sel.is_none() {
+                self.parts_dirty(); // their glow goes while you drag
                 self.label_p = 0.0; // a new selection: its label and handles pop in
                 self.badges_dirty(); // the badges step aside while you drag
                 self.kick();
@@ -478,16 +551,23 @@ impl Snip {
         let at = (0..self.windows.len()).find(|&i| {
             self.badge_shape(i).is_some_and(|(l, t, r, b)| rrect(px - (l + r) / 2.0, py - (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0, (b - t) / 2.0) <= 0.0)
         });
-        if at == self.hover {
+        let part = if at.is_none() { self.part_at(x, y) } else { None };
+        if at == self.hover && part == self.part {
             return;
         }
         self.hover = at;
+        if part != self.part {
+            self.set_part(part);
+            if part.is_some() {
+                self.next_origin = Some((px, py)); // its scan starts under the pointer
+            }
+        }
         if let Some(w) = at.map(|i| &mut self.windows[i]).filter(|w| w.label.is_none()) {
             let title: String = if w.title.chars().count() > 40 { w.title.chars().take(39).chain(['…']).collect() } else { w.title.clone() };
             w.label = raster(&self.window_text.replace("{}", &title), (-50.0 * self.bscale / self.scale) as i32, 600);
         }
         let old = self.drawn;
-        self.set_snap(at.map(|i| self.windows[i].rect));
+        self.set_snap(at.map(|i| self.windows[i].rect).or(part.map(|i| self.parts[i].rect)));
         let now = self.deco_rect();
         self.drawn = self.snap.map(|_| now);
         self.pending.push(old.map_or(now, |o| union(o, now)));
@@ -638,16 +718,19 @@ impl Snip {
                     Some(back)
                 }
                 None => {
-                    let origin = self.windows.iter().find(|w| w.rect == win).and_then(|w| w.badge).unwrap_or((win.2 as f32 - 1.0, win.1 as f32));
+                    let badge = self.windows.iter().find(|w| w.rect == win).and_then(|w| w.badge);
+                    let origin = self.next_origin.or(badge).unwrap_or((win.2 as f32 - 1.0, win.1 as f32));
                     let far = [(win.0, win.1), (win.2, win.1), (win.0, win.3), (win.2, win.3)]
                         .iter()
                         .map(|&(x, y)| (x as f32 - origin.0).hypot(y as f32 - origin.1))
                         .fold(0.0f32, f32::max);
-                    Some(Scan { win, origin, reach: far + SCAN_BAND * self.bscale + 4.0, t: 0.0, out: false, drawn: 0.0 })
+                    let soft = self.next_origin.is_some();
+                    Some(Scan { win, origin, reach: far + SCAN_BAND * self.bscale + 4.0, t: 0.0, out: false, drawn: 0.0, soft })
                 }
             };
         }
         self.snap = snap;
+        self.next_origin = None;
         self.kick();
     }
 
@@ -699,7 +782,7 @@ impl Snip {
         for x in x0.max(ea)..x1.min(eb) {
             let i = x as usize;
             if x >= sa && x < sb {
-                line[i] = tinted(from[i], base);
+                line[i] = if scan.soft { from[i] } else { tinted(from[i], base) };
                 continue;
             }
             let dist = (x as f32 + 0.5 - ox).hypot(dy);
@@ -709,7 +792,12 @@ impl Snip {
             }
             let wake = (1.0 - behind / band).max(0.0);
             let a = SCAN_BASE + SCAN_WAKE * wake * wake + SCAN_FRONT * (1.0 - behind / (2.5 * self.bscale)).max(0.0);
-            let lit = tinted(from[i], (a.min(1.0) * 256.0) as u32);
+            let lit = if scan.soft {
+                // a part: the screen as it is, the front a faint white line
+                blend(from[i], 0x00FF_FFFF, ((1.0 - behind / (2.5 * self.bscale)).max(0.0) * SOFT_FRONT * 256.0) as u32)
+            } else {
+                tinted(from[i], (a.min(1.0) * 256.0) as u32)
+            };
             line[i] = if behind >= 0.0 { lit } else { blend(line[i], lit, ((behind + 1.0) * 256.0) as u32) };
         }
     }
@@ -722,6 +810,9 @@ impl Snip {
     /// Redraws just the part of the screen the change touches.
     fn set_selection(&mut self, sel: Option<Rect>) {
         let old = self.drawn;
+        if sel.is_none() != self.sel.is_none() {
+            self.parts_dirty(); // their glow shows only with nothing selected
+        }
         self.sel = sel;
         if sel.is_none() {
             self.set_snap(None);
@@ -783,6 +874,18 @@ impl Snip {
                     self.pending.push(r); // a circle: just it and its flash
                 }
             }
+        }
+        if self.part.is_some() && self.part_p < 1.0 {
+            self.part_p = (self.part_p + dt / 0.30).min(1.0);
+            busy = true;
+            if let Some(r) = self.part_pill_dirty() {
+                self.pending.push(r);
+            }
+        }
+        if self.glow_t <= GLOW_S {
+            self.glow_t += dt; // past GLOW_S: one last frame at rest
+            busy = true;
+            self.parts_dirty();
         }
         for out in [false, true] {
             let Some(mut scan) = (if out { self.scan_out } else { self.scan }) else { continue };
@@ -938,10 +1041,13 @@ impl Snip {
                     Some(scan) => self.border_lit(&scan, d),
                     None => self.border(s, d, WHITE),
                 }
-                self.handles(s, d);
-                let (r, alpha) = self.springy_pill(self.label_rect(s), self.label_p, 8.0, d);
-                let (x, cy) = (r.0 as f32 + 14.0 * self.scale, (r.1 + r.3) as f32 / 2.0);
-                self.glyph_text(&label_text(s), x, cy, d, alpha);
+                // a part gets no handles nor size: just its pill
+                if !self.scan.is_some_and(|c| c.soft && self.snap.is_some()) {
+                    self.handles(s, d);
+                    let (r, alpha) = self.springy_pill(self.label_rect(s), self.label_p, 8.0, d);
+                    let (x, cy) = (r.0 as f32 + 14.0 * self.scale, (r.1 + r.3) as f32 / 2.0);
+                    self.glyph_text(&label_text(s), x, cy, d, alpha);
+                }
             }
             None if self.fly.is_some() => self.thumbnail(d),
             None => {
@@ -952,6 +1058,11 @@ impl Snip {
             }
         }
         if self.sel.is_none() && self.fly.is_none() {
+            self.parts_glow(d);
+            if let (Some(r), Some(t)) = (self.part_pill().filter(|_| self.part_p > 0.0), self.part_text.as_ref()) {
+                let (r, alpha) = self.springy_pill(r, self.part_p, 12.0, d);
+                self.blit_text(t, r.0 as f32 + 18.0 * self.scale, (r.1 + r.3) as f32 / 2.0, d, alpha);
+            }
             // back to front: a badge in front covers one behind it
             for i in (0..self.windows.len()).rev() {
                 if self.badge_dirty(i).is_some_and(|b| b.0 < d.2 && b.2 > d.0 && b.1 < d.3 && b.3 > d.1) {
@@ -1045,7 +1156,8 @@ impl Snip {
             }
             let reached = ((r - (x as f32 + 0.5 - scan.origin.0).hypot(y as f32 + 0.5 - scan.origin.1)) + 1.0).fclamp(0.0, 1.0);
             let dist = rrect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, hw, hh, 0.0);
-            mix(px, BLUE, cov((dist - 1.0).abs() - 1.0, 1.0) * 0.55 * reached);
+            let (color, a) = if scan.soft { (WHITE, SOFT_LINE) } else { (BLUE, 0.55) };
+            mix(px, color, cov((dist - 1.0).abs() - 1.0, 1.0) * a * reached);
         });
     }
 
@@ -1248,12 +1360,318 @@ impl Snip {
         // the selection lets go of the screen and flies to the capsule
         self.pending.push(self.drawn.unwrap_or(r));
         self.drawn = None;
+        self.parts_dirty();
+        self.set_part(None);
         (self.sel, self.snap, self.scan, self.scan_out) = (None, None, None, None);
+        self.parts.clear();
         self.badges_dirty();
         self.fly = Some(Fly { from: r, t: 0.0, shown: None, told: false });
         self.last = Instant::now();
         self.kick();
     }
+
+    // ---- the windows' parts -----------------------------------------------------
+
+    /// The search's result: the parts get their glow, a wave bringing it from the pointer.
+    fn parts_came(&mut self, generation: u32) {
+        let Some((g, found)) = PARTS.lock().ok().and_then(|mut p| p.take()) else { return };
+        // a window at a time, the front one first: each result holds all found so far
+        if g != generation || g != self.parts_gen || self.leaving || self.fly.is_some() || found.len() <= self.parts.len() {
+            return;
+        }
+        let first = self.parts.is_empty();
+        let from = self.parts.len();
+        self.parts = found.into_iter().map(|(win, rect)| Part { win, rect }).collect();
+        if !self.parts_on {
+            return; // kept for when Ctrl goes down
+        }
+        if first {
+            self.glow_from_pointer();
+        } else {
+            for i in from..self.parts.len() {
+                self.part_edges(i);
+            }
+            self.flush();
+        }
+        self.hover_pointer();
+    }
+
+    /// Ctrl down: the parts glow (a wave from the pointer) and the one under the pointer is offered. Ctrl up:
+    /// they go, and so does a part's offer.
+    fn set_parts_on(&mut self, on: bool) {
+        if on == self.parts_on || self.leaving || self.fly.is_some() {
+            return;
+        }
+        self.parts_on = on;
+        if on {
+            if !self.parts.is_empty() {
+                self.glow_from_pointer();
+            }
+            self.hover_pointer();
+        } else {
+            self.parts_dirty();
+            if self.part.is_some() {
+                let old = self.drawn;
+                self.set_part(None);
+                self.set_snap(None);
+                let now = self.deco_rect();
+                self.drawn = None;
+                self.pending.push(old.map_or(now, |o| union(o, now)));
+                self.pending.push(self.hint_dirty());
+            }
+            self.glow_t = GLOW_S + 1.0;
+            self.flush();
+            self.kick();
+        }
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        let mut cur = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cur) };
+        (cur.x - self.origin.0, cur.y - self.origin.1)
+    }
+
+    fn glow_from_pointer(&mut self) {
+        let (x, y) = self.pointer();
+        self.glow_origin = (x as f32, y as f32);
+        self.glow_t = 0.0;
+        self.parts_dirty();
+        self.kick();
+    }
+
+    /// The pointer may rest on a part already.
+    fn hover_pointer(&mut self) {
+        if self.sel.is_none() && !self.dragging {
+            let (x, y) = self.pointer();
+            self.hover_at(x, y);
+        }
+    }
+
+    /// The smallest part of the front window under (x, y).
+    fn part_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.parts_on {
+            return None;
+        }
+        let inside = |r: Rect| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
+        let win = self.windows.iter().position(|w| inside(w.rect))?;
+        (0..self.parts.len())
+            .filter(|&i| self.parts[i].win == win && inside(self.parts[i].rect))
+            .min_by_key(|&i| { let r = self.parts[i].rect; (r.2 - r.0) as i64 * (r.3 - r.1) as i64 })
+    }
+
+    /// Hovers part `part` (or none): its pill pops in, its glow gives way to the scan's line.
+    fn set_part(&mut self, part: Option<usize>) {
+        if part == self.part {
+            return;
+        }
+        if let Some(r) = self.part_pill_dirty() {
+            self.pending.push(r);
+        }
+        for i in [self.part, part].into_iter().flatten() {
+            self.part_edges(i);
+        }
+        self.part = part;
+        self.part_p = 0.0;
+        self.kick();
+    }
+
+    /// The hovered part's pill: at the bottom middle inside it, or below it when it does not fit.
+    fn part_pill(&self) -> Option<Rect> {
+        let p = self.parts.get(self.part?)?.rect;
+        let (t, s) = (self.part_text.as_ref()?, self.scale);
+        let (pw, ph, gap) = ((t.size().0 * s + 36.0 * s) as i32, (34.0 * s) as i32, (12.0 * s) as i32);
+        let x = ((p.0 + p.2 - pw) / 2).clamp(0, (self.w - pw).max(0));
+        let y = if p.3 - p.1 >= ph + 2 * gap && p.2 - p.0 >= pw + 2 * gap {
+            p.3 - gap - ph
+        } else if p.3 + gap + ph <= self.h {
+            p.3 + gap
+        } else {
+            (p.1 - gap - ph).max(0)
+        };
+        Some((x, y, x + pw, y + ph))
+    }
+
+    /// Where the pill may be drawn on its way in, shadow included.
+    fn part_pill_dirty(&self) -> Option<Rect> {
+        let r = self.part_pill()?;
+        let (m, v) = ((16.0 * self.scale) as i32, (30.0 * self.scale) as i32);
+        Some((r.0 - m, r.1 - v, r.2 + m, r.3 + v))
+    }
+
+    /// The bands along part `i`'s edges: all its glow touches.
+    fn part_edges(&mut self, i: usize) {
+        let Some(r) = self.parts.get(i).map(|p| p.rect) else { return };
+        let k = (4.0 * self.scale) as i32 + 4;
+        let o = 3;
+        self.pending.extend([
+            (r.0 - o, r.1 - o, r.2 + o, r.1 + k),
+            (r.0 - o, r.3 - k, r.2 + o, r.3 + o),
+            (r.0 - o, r.1 + k, r.0 + k, r.3 - k),
+            (r.2 - k, r.1 + k, r.2 + o, r.3 - k),
+        ]);
+    }
+
+    fn parts_dirty(&mut self) {
+        for i in 0..self.parts.len() {
+            self.part_edges(i);
+        }
+    }
+
+    /// The parts' faint glow (a line on the edge, a haze just inside it), brought by a wave from the pointer.
+    fn parts_glow(&self, d: Rect) {
+        if self.parts.is_empty() || self.leaving || !self.parts_on {
+            return;
+        }
+        let k = self.scale;
+        let running = self.glow_t < GLOW_S;
+        let (ox, oy) = self.glow_origin;
+        let far = [(0, 0), (self.w, 0), (0, self.h), (self.w, self.h)].iter().map(|&(x, y)| (x as f32 - ox).hypot(y as f32 - oy)).fold(0.0f32, f32::max);
+        let band = 80.0 * k;
+        let wave = (far + band) * ease_out(self.glow_t / GLOW_S);
+        let haze = 4.0 * k;
+        let inner = haze as i32 + 2;
+        for (i, p) in self.parts.iter().enumerate() {
+            let r = p.rect;
+            if self.part == Some(i) || r.0 - 3 >= d.2 || r.2 + 3 <= d.0 || r.1 - 3 >= d.3 || r.3 + 3 <= d.1 {
+                continue;
+            }
+            let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+            let (hw, hh) = ((r.2 - r.0) as f32 / 2.0 - 1.0, (r.3 - r.1) as f32 / 2.0 - 1.0);
+            let rad = (6.0 * k).min(hw).min(hh);
+            let glow = |px: &mut u32, x: i32, y: i32| {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let sdf = rrect(fx - cx, fy - cy, hw, hh, rad);
+                let line = cov(sdf.abs() - 0.5, 1.0);
+                let mist = if sdf < 0.0 { (1.0 + sdf / haze).max(0.0).powi(2) } else { 0.0 };
+                let mut a = line * GLOW_LINE + mist * GLOW_IN;
+                if running {
+                    let behind = wave - (fx - ox).hypot(fy - oy);
+                    let front = (1.0 - behind.abs() / (26.0 * k)).max(0.0);
+                    a = a * (behind / band).fclamp(0.0, 1.0) + (line + mist * 0.5) * front * GLOW_FRONT;
+                }
+                mix(px, WHITE, a);
+            };
+            // the four edge bands only: the inside of a big part is not walked
+            self.each_px((r.0 - 2, r.1 - 2, r.2 + 2, r.1 + inner), d, glow);
+            self.each_px((r.0 - 2, r.3 - inner, r.2 + 2, r.3 + 2), d, glow);
+            self.each_px((r.0 - 2, r.1 + inner, r.0 + inner, r.3 - inner), d, glow);
+            self.each_px((r.2 - inner, r.1 + inner, r.2 + 2, r.3 - inner), d, glow);
+        }
+    }
+}
+
+// ---- the windows' parts, through UI Automation ------------------------------------
+
+type Found = Vec<(usize, Rect)>; // (window index, part)
+static PARTS: Mutex<Option<(u32, Found)>> = Mutex::new(None);
+static PARTS_GEN: AtomicU32 = AtomicU32::new(0); // the search that counts: an older one's result is dropped
+
+/// Looks for the parts of `wins` (handle, frame; front first) on a thread of its own and posts WM_SNIP_PARTS to
+/// `to` after each window. Returns the search's generation.
+fn find_parts(to: HWND, wins: Vec<(isize, Rect)>, origin: (i32, i32), scale: f32) -> u32 {
+    let generation = PARTS_GEN.fetch_add(1, AcqRel) + 1;
+    let to = to.0 as isize;
+    let _ = std::thread::Builder::new().name("snip parts".into()).spawn(move || unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // never in the overlay's way
+        // after each window, all found so far: the front window's parts are there without waiting for the rest
+        parts_of(&wins, origin, scale, |so_far| {
+            if PARTS_GEN.load(Acquire) != generation || so_far.is_empty() {
+                return PARTS_GEN.load(Acquire) == generation; // false: the overlay closed, stop
+            }
+            if let Ok(mut p) = PARTS.lock() {
+                *p = Some((generation, so_far.to_vec()));
+            }
+            let _ = PostMessageW(HWND(to as _), WM_SNIP_PARTS, WPARAM(generation as usize), LPARAM(0));
+            true
+        });
+    });
+    generation
+}
+
+/// Each window's tree, a level at a time (`each` hears all found after each window; false stops), down to PART_DEPTH levels smaller than the window, within PART_NODES elements a window and PART_TIME
+/// in all (the calls time out on an app that does not answer). Kept: panes, groups, documents, pictures, lists,
+/// tables, trees, tabs, toolbars, edits that are big enough, not almost the whole window, not under a window in
+/// front, and not the same as one already kept (nested panes often share a rectangle).
+unsafe fn parts_of(wins: &[(isize, Rect)], origin: (i32, i32), scale: f32, mut each: impl FnMut(&[(usize, Rect)]) -> bool) -> usize {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+        return 0;
+    }
+    let found = (|| {
+        let mut out: Vec<(usize, Rect)> = Vec::new();
+        let Ok(auto) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return 0 };
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetConnectionTimeout(300);
+            let _ = a2.SetTransactionTimeout(400);
+        }
+        let (Ok(cache), Ok(cond)) = (auto.CreateCacheRequest(), auto.ControlViewCondition()) else { return 0 };
+        for id in [UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId] {
+            let _ = cache.AddProperty(id);
+        }
+        let kinds = [
+            UIA_PaneControlTypeId, UIA_GroupControlTypeId, UIA_DocumentControlTypeId, UIA_ImageControlTypeId, UIA_ListControlTypeId,
+            UIA_DataGridControlTypeId, UIA_TableControlTypeId, UIA_TreeControlTypeId, UIA_TabControlTypeId, UIA_ToolBarControlTypeId,
+            UIA_EditControlTypeId, UIA_CustomControlTypeId, UIA_WindowControlTypeId,
+        ];
+        let start = Instant::now();
+        let min = (PART_MIN * scale) as i32;
+        let area = |r: Rect| (r.2 - r.0) as i64 * (r.3 - r.1) as i64;
+        let overlap = |a: Rect, b: Rect| area((a.0.max(b.0), a.1.max(b.1), a.2.min(b.2).max(a.0.max(b.0)), a.3.min(b.3).max(a.1.max(b.1))));
+        for (wi, &(hwnd, win)) in wins.iter().enumerate() {
+            if out.len() >= PART_MAX || start.elapsed() > PART_TIME {
+                break;
+            }
+            let Ok(root) = auto.ElementFromHandleBuildCache(HWND(hwnd as _), &cache) else { continue };
+            let (mut level, mut seen) = (vec![(root, 0)], 0);
+            for _ in 0..PART_LEVELS {
+                let mut next = Vec::new();
+                for (e, depth) in &level {
+                    if seen >= PART_NODES || out.len() >= PART_MAX || start.elapsed() > PART_TIME {
+                        break;
+                    }
+                    let Ok(kids) = e.FindAllBuildCache(TreeScope_Children, &cond, &cache) else { continue };
+                    for k in 0..kids.Length().unwrap_or(0) {
+                        seen += 1;
+                        let Ok(c) = kids.GetElement(k) else { continue };
+                        if c.CachedIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                            continue;
+                        }
+                        let Ok(b) = c.CachedBoundingRectangle() else { continue };
+                        let r = ((b.left - origin.0).max(win.0), (b.top - origin.1).max(win.1), (b.right - origin.0).min(win.2), (b.bottom - origin.1).min(win.3));
+                        if r.2 - r.0 < min || r.3 - r.1 < min * 2 / 3 {
+                            continue; // too small, and so is all inside it
+                        }
+                        let kind = c.CachedControlType().unwrap_or_default();
+                        let whole = area(r) * 10 >= area(win) * 9;
+                        let keep = kinds.contains(&kind)
+                            && !whole
+                            && !wins[..wi].iter().any(|&(_, f)| overlap(r, f) > 0)
+                            && !out.iter().any(|&(_, o)| overlap(o, r) * 10 >= area(o).max(area(r)) * 9);
+                        if keep && out.len() < PART_MAX {
+                            out.push((wi, r));
+                        }
+                        let depth = depth + usize::from(!whole);
+                        if depth < PART_DEPTH {
+                            next.push((c, depth));
+                        }
+                    }
+                }
+                level = next;
+                if level.is_empty() {
+                    break;
+                }
+            }
+            if !each(&out) {
+                break;
+            }
+        }
+        out.len()
+    })();
+    CoUninitialize();
+    found
 }
 
 /// `a` moved toward `b` by `k`/256.

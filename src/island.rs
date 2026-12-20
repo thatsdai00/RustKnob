@@ -2720,7 +2720,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_APP_SNIP => {
             let s = st();
             if s.cfg.screenshot && s.setup.is_none() {
-                snip::start(hwnd, s.strings().snip_hint, s.strings().snip_window);
+                snip::start(hwnd, s.strings().snip_hint, s.strings().snip_window, s.strings().snip_part);
             }
         }
         WM_APP_SNIP_CANCEL => snip::cancel(),
